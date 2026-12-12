@@ -2290,13 +2290,13 @@ pub(crate) fn before_resize() {
 }
 
 /// Whether the steps between shown pictures start when the card has made
-/// the first generated one (`LARP_FG_PACE_MADE`, on unless `0`) or at the
+/// the first generated one (`LARP_FG_PACE_MADE=1`; off by default: on an RX 7900 XTX waiting for it held the title at ~43 fps, without it 60 fps and 120 even pictures a second) or at the
 /// title's present, as before.
 /// Adapted from Project ReVIve (vx-gpu/src/dlssfg.rs `pace_from_made`,
 /// `clamp_step`, `anchor_wait_cap`, `ShownMeter`), GPL-3.0.
 fn pace_from_made() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_FG_PACE_MADE").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| std::env::var("LARP_FG_PACE_MADE").map_or(false, |v| v.trim() == "1"))
 }
 
 /// Clamps a measured title frame step before smoothing into `Presenting::interval`.
