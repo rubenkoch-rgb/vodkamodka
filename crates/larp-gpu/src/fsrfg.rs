@@ -1,8 +1,7 @@
 //! AMD FSR frame generation: the second of [`crate::dlssfg`]'s two
-//! generators, through AMD's runtime ([`crate::ffx`]), which runs the newest
-//! version the card has (FSR 4's frame generation on the cards that have
-//! it, else FSR 3.1's frame interpolation). It generates one frame to each
-//! of the title's.
+//! generators, through AMD's runtime ([`crate::ffx`]). The optional
+//! `LARP_FSR_FG_VERSION` selects the interpolation provider independently
+//! of the upscaler. FSR generates one frame per title frame.
 //!
 //! It is driven by hand (`frame-interpolation-api.md`, "Dispatch frame
 //! generation"): AMD's replacement swap chain is not made, since
@@ -70,6 +69,37 @@ struct CreateDesc {
 struct CreateVersion {
     header: Header,
     version: u32,
+}
+
+/// AMD FidelityFX `ffxOverrideVersion` for this effect only.
+#[repr(C)]
+struct ProviderOverride {
+    header: Header,
+    version_id: u64,
+}
+
+fn provider_id(request: &str, choices: &[(u64, String)]) -> Option<u64> {
+    let request = request.trim();
+    if request.is_empty() || request.eq_ignore_ascii_case("default") {
+        return None;
+    }
+    choices.iter().find_map(|(id, version)| {
+        let suffix = version.strip_prefix(request)?;
+        (suffix.is_empty() || suffix.starts_with('.')).then_some(*id)
+    })
+}
+
+#[test]
+fn fg_provider_selects_only_offered_versions() {
+    let choices = [(1, "4.0.2".to_string()), (2, "3.1.6".to_string())];
+    assert_eq!(provider_id("3.1", &choices), Some(2));
+    assert_eq!(provider_id(" 3.1 ", &choices), Some(2));
+    assert_eq!(provider_id("3.1", &[(3, "3.10.1".into())]), None);
+    assert_eq!(provider_id("3.1", &[]), None);
+    assert_eq!(provider_id("4.0.2", &choices), Some(1));
+    for value in ["3.1.7", "3.10", "default", ""] {
+        assert_eq!(provider_id(value, &choices), None);
+    }
 }
 
 /// `ffxConfigureDescFrameGeneration`.
@@ -330,23 +360,50 @@ impl Context {
         if let Some(why) = unfit_context(size, render, ffx::surface_format(format)) {
             return Err(format!("the context is not asked for: {why}"));
         }
-        let mut backend = ffx::backend().ok_or("no host device")?;
-        let mut version =
-            CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: &mut backend.header }, version: HEADERS_VERSION };
-        let mut desc = CreateDesc {
-            header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut version.header },
-            flags,
-            display: size,
-            max_render: render,
-            format: ffx::surface_format(format),
+        let requested = std::env::var("LARP_FSR_FG_VERSION").unwrap_or_default();
+        let requested = requested.trim();
+        let pin = if requested.is_empty() || requested.eq_ignore_ascii_case("default") {
+            None
+        } else {
+            let id = provider_id(requested, &ffx::versions(ffx::CREATE_FRAMEGENERATION));
+            if id.is_none() {
+                tracing::warn!(requested, "FSR frame generation provider unavailable, using the SDK default");
+            }
+            id
         };
-        let mut handle: ffx::Context = std::ptr::null_mut();
-        // SAFETY: a chain of descriptions that live until the call returns;
-        // no allocation callbacks.
-        let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
-        if result != OK || handle.is_null() {
-            return Err(format!("the context could not be made (FidelityFX {result})"));
-        }
+        let create = |pin: Option<u64>| -> Result<ffx::Context, String> {
+            let mut backend = ffx::backend().ok_or("no host device")?;
+            let mut choice = ProviderOverride {
+                header: Header { kind: ffx::OVERRIDE_VERSION, next: &mut backend.header },
+                version_id: pin.unwrap_or_default(),
+            };
+            let next: *mut Header = if pin.is_some() { &mut choice.header } else { &mut backend.header };
+            let mut version = CreateVersion {
+                header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next },
+                version: HEADERS_VERSION,
+            };
+            let mut desc = CreateDesc {
+                header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut version.header },
+                flags,
+                display: size,
+                max_render: render,
+                format: ffx::surface_format(format),
+            };
+            let mut handle: ffx::Context = std::ptr::null_mut();
+            // SAFETY: all descriptors live through this synchronous call.
+            let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
+            if result != OK || handle.is_null() {
+                return Err(format!("the context could not be made (FidelityFX {result})"));
+            }
+            Ok(handle)
+        };
+        let mut handle = match create(pin) {
+            Err(err) if pin.is_some() => {
+                tracing::warn!(%requested, %err, "FSR FG provider refused, retrying with SDK default");
+                create(None)?
+            }
+            result => result?,
+        };
         let provider = ffx::provider(&mut handle).unwrap_or_else(|| "?".to_owned());
         let mut usage = MemoryUsage::default();
         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
