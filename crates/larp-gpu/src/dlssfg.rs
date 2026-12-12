@@ -1209,9 +1209,12 @@ impl Presenting {
 
     fn present(&self) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
-        let (sync_interval, flags) = crate::host::present_params();
+        // At interval 0, tearing allowed where the system can: a present that
+        // waits a vblank here holds the presenting lock and the title's next
+        // frame behind it. Our pacer times the pictures instead.
+        // Adapted from Project ReVIve (vx-gpu/src/dlssfg.rs `present`), GPL-3.0.
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(sync_interval, flags) });
+        crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
         PRESENTED.fetch_add(1, Relaxed);
     }
 
