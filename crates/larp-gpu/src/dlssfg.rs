@@ -1102,9 +1102,28 @@ impl Presenting {
             self.swap_chain.GetBuffer::<ID3D12Resource>(index)
         };
         let Ok(back) = back else { return };
-        let (size, format) = self.window;
-        // Copied where it has the window's size, drawn stretched where not.
-        let whole = [pictures.made_for.0, pictures.made_for.1] == size;
+        let (_, format) = self.window;
+        // The back buffer's own size, not the one asked at the last resize:
+        // a copy of a picture into a larger buffer fills only its top left.
+        // SAFETY: a live resource.
+        let desc = unsafe { back.GetDesc() };
+        let size = [u32::try_from(desc.Width).unwrap_or(u32::MAX), desc.Height];
+        let picture = [pictures.made_for.0, pictures.made_for.1];
+        // Copied where it has the buffer's size, drawn in the part of the
+        // picture's shape where not (the rest cleared: bars).
+        let whole = picture == size;
+        let viewport = if whole { None } else { crate::planes::fit_viewport(size, picture) };
+        if !whole {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::info!(
+                    picture = format_args!("{}x{}", picture[0], picture[1]),
+                    back_buffer = format_args!("{}x{}", size[0], size[1]),
+                    viewport = ?viewport.map(|v| [v.TopLeftX, v.TopLeftY, v.Width, v.Height]),
+                    "frame generation: pictures drawn into a back buffer of another size (said once)"
+                );
+            }
+        }
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
         let ran = self.run(host, |list| {
@@ -1127,10 +1146,14 @@ impl Presenting {
                 if !whole || !pictures.over.is_empty() {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     if !whole {
-                        crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
+                        if viewport.is_some() {
+                            list.ClearRenderTargetView(host.rtv(0, Some(&back), None), &[0.0, 0.0, 0.0, 1.0], None);
+                        }
+                        let viewed = DXGI_FORMAT(pictures.made_for.2);
+                        crate::planes::record_in(host, list, &back, size, format, source, viewed, false, viewport);
                     }
                     for (plane, viewed) in &pictures.over {
-                        crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
+                        crate::planes::record_in(host, list, &back, size, format, plane, *viewed, true, viewport);
                     }
                 }
                 if crate::overlay::shown() {
