@@ -101,13 +101,12 @@ fn round_rpi_handles_both_sides_of_ties_and_large_odd_integers() {
 
 #[test]
 fn move_and_select_modifiers_match_integer_masks() {
-    // v_mov_b32 v0, -abs(v1) must clear the sign before flipping it.
+    // v_mov_b32 v0, -abs(v1) sets the sign bit in a single integer OR.
     let [lo, hi] = vop3(0x181, 0, 257, 0, 0);
     let mov = emit_image_load_cs(&[lo | 1 << 8, hi | 1 << 29]);
-    let [a0, a1] = vop3(0x11b, 6, 257, 255, 0);
-    let [x0, x1] = vop3(0x11d, 0, 262, 255, 0);
-    let masks = emit_image_load_cs(&[a0, a1, 0x7fff_ffff, x0, x1, 0x8000_0000]);
-    assert!(mov == masks, "modified move differs from AND then XOR");
+    let [o0, o1] = vop3(0x11c, 0, 257, 255, 0);
+    let signed = emit_image_load_cs(&[o0, o1, 0x8000_0000]);
+    assert!(mov == signed, "negative absolute value differs from setting the sign bit");
 
     // v_cndmask_b32 v0, -v1, abs(v2), vcc. The mask is a separate operand.
     let cmp = 0x7c00_0000 | 0xc2 << 17 | 3 << 9 | 128;
@@ -149,6 +148,89 @@ fn modifiers_follow_sdwa_and_dpp_and_keep_output_clamp() {
     let [lo, hi] = vop3(0x101, 0, 257, 258, 106);
     let clamped = emit_image_load_cs(&[cmp, lo | 1 << 15, hi | 1 << 29]);
     assert!(dxil_names(&clamped).iter().any(|n| n == "dx.op.unary.f32"));
+}
+
+#[test]
+fn cube_gradient_sampling_clamps_the_level_only_for_image_sample_d_cl() {
+    // Track the explicit LOD operand of SampleLevel through the generated DXIL.
+    // A maximum of the two gradients already exists in both variants.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Value {
+        Other,
+        Bits(u64),
+        Log,
+        Clamped,
+    }
+    let mut validator = Validator::default_path().map(|path| Validator::load(Some(&path)).unwrap());
+    for (a16, clamp) in [(false, false), (true, false), (false, true), (true, true)] {
+        // The last address carries a distinctive 2.5 minimum, in v8 or
+        // the upper half of v4 beside face zero for packed coordinates.
+        let mut body: Vec<_> = (12..16).map(|s| s_mov_b32(s, 128)).collect();
+        let minimum = 2.5f32.to_bits();
+        if a16 {
+            body.extend([vop1(1, 4, 255), 0x4100_0000]);
+        } else {
+            body.extend((0..3).map(|i| vop1(1, 5 + i, u16::from(i))));
+            body.extend([vop1(1, 8, 255), minimum]);
+        }
+        let op = if clamp { 0x23 } else { 0x22 };
+        body.extend([
+            0x3c << 26 | op << 18 | 1 << 8 | 3 << 3,
+            u32::from(a16) << 30 | 3 << 21 | 4 << 16 | 1,
+        ]);
+        let mut native = image_program(&body);
+        native.vgprs = 12;
+        let p = ir::build(&native.code, false, native.vgprs).unwrap();
+        let mut dxil = emit_program(&native, &p);
+        let mut values = Vec::new();
+        let mut level = None;
+        dxil_records(&dxil, |block, code, ops| {
+            if level.is_some() {
+                return;
+            }
+            let read = |i: usize| values[values.len() - ops[i] as usize];
+            let value = match (block, code) {
+                (11, 4) => Value::Bits(ops[0] >> 1),
+                (11, 6) => Value::Bits(ops[0]),
+                (11, 3 | 7) => Value::Other,
+                (12, 1 | 10 | 11) => return,
+                // With constant folding off, the high half is unpacked in DXIL.
+                (12, 2) => match (ops[2], read(0), read(1)) {
+                    (op, Value::Bits(x), Value::Bits(n)) if op == super::Bin::LShr as u64 => {
+                        Value::Bits(x >> (n & 31))
+                    }
+                    (op, Value::Bits(x), Value::Bits(y)) if op == super::Bin::And as u64 => {
+                        Value::Bits(x & y)
+                    }
+                    _ => Value::Other,
+                },
+                (12, 3) if ops[2] == super::Cast::Bitcast as u64 => read(0),
+                (12, 34) => match read(4) {
+                    Value::Bits(23) => Value::Log,
+                    Value::Bits(131) if read(5) == Value::Bits(0x4100) => {
+                        Value::Bits(minimum.into())
+                    }
+                    Value::Bits(35) if read(5) == Value::Log => {
+                        assert_eq!(read(6), Value::Bits(minimum.into()), "a16={a16}");
+                        Value::Clamped
+                    }
+                    Value::Bits(62) => {
+                        level = Some(read(ops.len() - 1));
+                        return;
+                    }
+                    _ => Value::Other,
+                },
+                (12, _) => Value::Other,
+                _ => return,
+            };
+            values.push(value);
+        });
+        let expected = if clamp { Value::Clamped } else { Value::Log };
+        assert_eq!(level, Some(expected), "a16={a16}, clamp={clamp}");
+        if let Some(v) = &mut validator {
+            v.validate(&mut dxil).expect("cube gradient DXIL");
+        }
+    }
 }
 
 #[test]
@@ -199,4 +281,110 @@ fn array_lod_reads_only_spatial_vgprs() {
             v.validate(&mut dxil).expect("array LOD DXIL");
         }
     }
+}
+
+// 2D and 2D-array samples with an immediate sampler and a UAV sink. Keep
+// the array slice and explicit level recognisable through constant folding.
+fn shadow_sample(listed: bool, op: u32, dim: u32, unorm: bool, w0: u32, w2: u32) -> Vec<u8> {
+    use crate::emit::by_hash::{Lowering, enter_lowering};
+
+    let _lowering = enter_lowering(Lowering { rounded_points: listed, ..Lowering::default() });
+    let mut body = Vec::new();
+    for (reg, word) in [(12, w0), (13, 0x00ff_f000), (14, w2), (15, 0)] {
+        body.extend([s_mov_b32(reg, 255), word]);
+    }
+    if dim == 5 {
+        body.extend([vop1(1, 3, 255), 2.0f32.to_bits(), vop1(1, 4, 255), 3.25f32.to_bits()]);
+    }
+    body.extend([
+        0x3c << 26 | op << 18 | u32::from(unorm) << 12 | 1 << 8 | dim << 3,
+        3 << 21 | 4 << 16 | 1,
+    ]);
+    let native = image_program(&body);
+    let p = ir::build(&native.code, false, native.vgprs).unwrap();
+    emit_program(&native, &p)
+}
+
+#[test]
+fn shadow_rounding_requires_normalized_point_samples_at_an_explicit_level() {
+    let clamp = 2 | 2 << 3 | 2 << 6;
+    let point = 1 << 26;
+    // image_sample_l v0, v[1:3], s[16:23], s[12:15] dmask:0x1
+    for (op, unorm, w0, w2, moves) in [
+        (0x24, false, clamp, point, true),
+        (0x24, false, clamp, 0, true), // mip filtering disabled
+        (0x24, false, clamp | 1 << 27, point, false),
+        (0x24, false, clamp, point | 1 << 20, false),
+        (0x24, false, clamp, point | 1 << 22, false),
+        (0x24, false, clamp, 2 << 26, false),
+        (0x24, true, clamp, point, false),
+        (0x27, false, clamp, point, false), // image_sample_lz
+    ] {
+        let dxil = |on| shadow_sample(on, op, 1, unorm, w0, w2);
+        let stock = dxil(false);
+        let rounded = dxil(true);
+        assert_eq!(rounded != stock, moves, "op={op:#x} unorm={unorm} {w0:#x} {w2:#x}");
+        if moves {
+            let sizes = |code| dxil_names(code).iter().any(|n| n == "dx.op.getDimensions");
+            assert!(!sizes(&stock) && sizes(&rounded));
+        }
+    }
+}
+
+#[test]
+fn shadow_rounding_uses_each_mip_axis_and_preserves_layer_and_lod() {
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Value {
+        Other,
+        Bits(u64),
+        BoundedMip,
+        Size,
+        Axis(u64),
+        Step(u64),
+        Shifted(u64),
+    }
+    use Value::*;
+    let dxil = shadow_sample(true, 0x24, 5, false, 2 | 2 << 3 | 2 << 6, 1 << 26);
+    let mut values = Vec::new();
+    let mut sampled = None;
+    dxil_records(&dxil, |block, code, ops| {
+        if sampled.is_some() {
+            return;
+        }
+        let read = |i: usize| values[values.len() - ops[i] as usize];
+        let value = match (block, code) {
+            (11, 4) => Bits(ops[0] >> 1),
+            (11, 6) => Bits(ops[0]),
+            (11, 3 | 7) => Other,
+            (12, 1 | 10 | 11) => return,
+            (12, 34) => match read(4) {
+                Bits(40) => BoundedMip, // UMin with the last level of the view
+                Bits(72) if read(6) == BoundedMip => Size,
+                Bits(39) => match (read(5), read(6)) {
+                    (Axis(k), Bits(1)) | (Bits(1), Axis(k)) => Axis(k),
+                    _ => Other,
+                },
+                Bits(62) => {
+                    sampled = Some([read(7), read(8), read(9), read(ops.len() - 1)]);
+                    return;
+                }
+                _ => Other,
+            },
+            (12, 26) if read(0) == Size => Axis(ops[1]),
+            (12, 3) => read(0),
+            (12, 2) if ops[2] == super::Bin::SDiv as u64 => match (read(0), read(1)) {
+                (Bits(step), Axis(k)) if step == u64::from((1.0f32 / 512.0).to_bits()) => Step(k),
+                _ => Other,
+            },
+            (12, 2) if ops[2] == super::Bin::Add as u64 => match (read(0), read(1)) {
+                (Step(k), _) | (_, Step(k)) => Shifted(k),
+                _ => Other,
+            },
+            (12, _) => Other,
+            _ => return,
+        };
+        values.push(value);
+    });
+    let bits = |v: f32| Bits(u64::from(v.to_bits()));
+    assert_eq!(sampled, Some([Shifted(0), Shifted(1), bits(2.0), bits(3.25)]));
 }

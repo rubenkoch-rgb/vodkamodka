@@ -50,7 +50,28 @@ fn round_rpi(s: &mut Shader, c: usize, a: V) -> V {
     s.m.select(c, up, next, down)
 }
 
+// A sign modifier on a 32-bit word (or the high word of a double). For
+// -abs(x), set the sign directly so the non-finite check can still see
+// the source through a bitcast on either side of the operation.
+fn sign_mask(abs: bool, neg: bool) -> Option<(Bin, u32)> {
+    match (abs, neg) {
+        (false, false) => None,
+        (true, false) => Some((Bin::And, 0x7fff_ffff)),
+        (false, true) => Some((Bin::Xor, 0x8000_0000)),
+        (true, true) => Some((Bin::Or, 0x8000_0000)),
+    }
+}
+
 fn legacy_product(m: &mut Module, block: usize, a: V, b: V, fast: bool) -> V {
+    // The legacy rule returns +0 even for -0 * infinity or NaN. Fold
+    // before emitting the product, including literal register bitcasts.
+    let ka = m.float_k(a);
+    let kb = m.float_k(b);
+    // Guest threads can treat denormal inputs as zero. Only fold ±0 bits.
+    let literal_zero = |x: f32| x.to_bits() & 0x7fff_ffff == 0;
+    if ka.is_some_and(literal_zero) || kb.is_some_and(literal_zero) {
+        return m.f32(0);
+    }
     let product = m.bin(block, Bin::Mul, a, b);
     if fast {
         return product;
@@ -61,10 +82,9 @@ fn legacy_product(m: &mut Module, block: usize, a: V, b: V, fast: bool) -> V {
     // for two dynamic operands fall through to the 2-compare baseline instead of emitting
     // FAbs + FAbs + FMin + OEQ (which bloats DXIL without helping).
     if host_float_bits() & 2 != 0 {
-        let nonzero_normal = |x: V| m.float_k(x).is_some_and(|k| k.is_normal());
-        let asked = if nonzero_normal(a) {
+        let asked = if ka.is_some_and(f32::is_normal) {
             Some(b)
-        } else if nonzero_normal(b) {
+        } else if kb.is_some_and(f32::is_normal) {
             Some(a)
         } else {
             None
@@ -113,13 +133,85 @@ fn host_float_bits_gating_and_legacy_mul_shortcut() {
 #[cfg(test)]
 #[test]
 fn legacy_product_fast_path_emits_one_instruction() {
-    for (fast, result) in [(true, V::Inst(0)), (false, V::Inst(4))] {
+    for (fast, result) in [(true, V::Inst(2)), (false, V::Inst(6))] {
         let mut module = Module::default();
         let block = module.new_block();
-        let zero = module.f32(0);
-        let infinity = module.f32(f32::INFINITY.to_bits());
-        assert_eq!(legacy_product(&mut module, block, zero, infinity, fast), result);
+        let float = module.float();
+        let ptr = module.global("input", float, 3);
+        let x = module.load(block, ptr);
+        let y = module.load(block, ptr);
+        assert_eq!(legacy_product(&mut module, block, x, y, fast), result);
     }
+}
+
+#[test]
+fn legacy_mul_by_literal_zero_folds_without_emitting_a_product() {
+    let mut m = Module::default();
+    let b = m.new_block();
+    let float = m.float();
+    let ptr = m.global("input", float, 3);
+    let positive = m.f32(0);
+    let negative = m.f32((-0.0f32).to_bits());
+    let bits = m.i32(0x8000_0000);
+    let cast = m.cast(b, Cast::Bitcast, bits, float);
+    for x in [m.load(b, ptr), m.f32(f32::INFINITY.to_bits()), m.f32(f32::NAN.to_bits())] {
+        for zero in [positive, negative, cast] {
+            for fast in [false, true] {
+                assert_eq!(legacy_product(&mut m, b, x, zero, fast), positive);
+                assert_eq!(legacy_product(&mut m, b, zero, x, fast), positive);
+            }
+        }
+    }
+    let x = m.load(b, ptr);
+    assert_eq!(x, V::Inst(2), "only the cast and the first load precede this");
+    for subnormal in [m.f32(1), m.f32(0x8000_0001)] {
+        assert!(matches!(legacy_product(&mut m, b, subnormal, x, true), V::Inst(_)));
+    }
+}
+
+#[test]
+fn legacy_mul_recognizes_non_finite_register_bits_and_sign_changes() {
+    let mut m = Module::default();
+    let b = m.new_block();
+    let (float, int) = (m.float(), m.int(32));
+    for bits in [0x7f80_0000, 0xffc0_0000, 0x3f80_0000, 1, 0x8000_0000] {
+        let raw = m.i32(bits);
+        let value = m.cast(b, Cast::Bitcast, raw, float);
+        assert_eq!(m.may_be_non_finite(value, 3), !f32::from_bits(bits).is_finite());
+    }
+    let one = m.f32(1.0f32.to_bits());
+    let ptr = m.global("input", float, 3);
+    let x = m.load(b, ptr);
+    let reciprocal = m.bin(b, Bin::SDiv, one, x);
+    let bits = m.cast(b, Cast::Bitcast, reciprocal, int);
+    assert!(sign_mask(false, false).is_none());
+    for (abs, neg) in [(true, false), (false, true), (true, true)] {
+        let (op, mask) = sign_mask(abs, neg).unwrap();
+        for word in [0, 0x8000_0000, 1, 0x8000_0001, 0x7f80_0000, 0xffc0_1234] {
+            let result = match op {
+                Bin::And => word & mask,
+                Bin::Or => word | mask,
+                Bin::Xor => word ^ mask,
+                _ => unreachable!(),
+            };
+            let magnitude = if abs { word & 0x7fff_ffff } else { word };
+            assert_eq!(result, if neg { magnitude ^ 0x8000_0000 } else { magnitude });
+        }
+        let k = m.i32(mask);
+        for (lhs, rhs) in [(bits, k), (k, bits)] {
+            let masked = m.bin(b, op, lhs, rhs);
+            let f = m.cast(b, Cast::Bitcast, masked, float);
+            assert!(m.may_be_non_finite(f, 3));
+            let V::Inst(i) = m.bin(b, Bin::Mul, f, x) else { unreachable!() };
+            assert!(m.strict_fp_insts()[i as usize], "fast math would discard the infinity");
+        }
+    }
+    let mask = m.i32(0x007f_ffff);
+    let mantissa = m.bin(b, Bin::And, bits, mask);
+    let finite = m.cast(b, Cast::Bitcast, mantissa, float);
+    assert!(!m.may_be_non_finite(finite, 3));
+    let V::Inst(i) = m.bin(b, Bin::Mul, finite, x) else { unreachable!() };
+    assert!(!m.strict_fp_insts()[i as usize]);
 }
 
 /// The ten class bits are sNaN, qNaN, -inf, -normal, -subnormal, -0,
@@ -345,6 +437,23 @@ enum Stop {
     /// ([`Lower::gone`]).
     Ask(Vec<usize>, Vec<usize>, Vec<usize>),
     Fail(ShaderError),
+}
+
+/// The four channels of one console position export in the DXIL distance signature.
+fn distance_channels(outputs: &[SigElement], position: u8) -> Result<[Option<(usize, u8)>; 4], Why> {
+    let mut distances = Vec::new();
+    for (id, output) in outputs.iter().enumerate() {
+        match output.kind {
+            4 | 5 => return Err("render-target or viewport index exports"),
+            6 | 7 => distances.push(id),
+            _ => {}
+        }
+    }
+    distances.sort_by_key(|&id| (outputs[id].kind, outputs[id].index));
+    let mut channels = distances.iter()
+        .flat_map(|&id| (0..outputs[id].cols).map(move |col| (id, col)))
+        .skip(usize::from(position - 1) * 4);
+    Ok(std::array::from_fn(|_| channels.next()))
 }
 
 /// DXIL signature element for each hardware color export. The full-width
@@ -3011,10 +3120,7 @@ thread_local! {
 /// no wave operation and no exchange between the two host waves for those. Exact; asked for
 /// per program (`super::by_hash`), so that every other program's translation stays as it is.
 pub(super) fn with_made<R>(f: impl FnOnce() -> R) -> R {
-    let was = MADE.replace(true);
-    let r = f();
-    MADE.set(was);
-    r
+    crate::with_translation_setting(&MADE, true, f)
 }
 
 /// Whether [`with_made`] holds on this thread.
@@ -3028,10 +3134,7 @@ pub(super) fn made_on() -> bool {
 /// depend on the other half. Those rules are only on here, so every other program is lowered
 /// as before.
 pub(super) fn with_console_branches<R>(f: impl FnOnce() -> R) -> R {
-    let was = CONSOLE_BRANCHES.replace(true);
-    let r = f();
-    CONSOLE_BRANCHES.set(was);
-    r
+    crate::with_translation_setting(&CONSOLE_BRANCHES, true, f)
 }
 
 /// As [`with_local_waves`], with every other use of a lane mask as a number
@@ -3042,10 +3145,7 @@ pub(super) fn with_console_branches<R>(f: impl FnOnce() -> R) -> R {
 /// thread group gets per-half results. The last resort for programs that
 /// do not translate otherwise.
 pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
-    let was = LOCAL_ANY.replace(true);
-    let r = with_local_waves(f);
-    LOCAL_ANY.set(was);
-    r
+    crate::with_translation_setting(&LOCAL_ANY, true, || with_local_waves(f))
 }
 
 /// Runs `f` with (`on`) the LDS reads of lanes outside EXEC kept inside the group's memory:
@@ -3054,10 +3154,7 @@ pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
 /// [`super::by_hash::idle_lds_reads`] names, so that every other program is lowered as
 /// before.
 pub(super) fn with_idle_lds_reads<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    let was = IDLE_LDS_READS.replace(on);
-    let r = f();
-    IDLE_LDS_READS.set(was);
-    r
+    crate::with_translation_setting(&IDLE_LDS_READS, on, f)
 }
 
 /// Runs `f` with console wave64 programs on 32-lane hosts lowered with each
@@ -3077,10 +3174,7 @@ pub(super) fn with_idle_lds_reads<R>(on: bool, f: impl FnOnce() -> R) -> R {
 /// say, with one wave per thread group) gets its half's result. It is used
 /// only for programs that do not translate otherwise.
 pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
-    let was = LOCAL_WAVES.replace(true);
-    let r = f();
-    LOCAL_WAVES.set(was);
-    r
+    crate::with_translation_setting(&LOCAL_WAVES, true, f)
 }
 
 /// The refusal of a descriptor load that no instruction uses.
@@ -3097,10 +3191,7 @@ thread_local! {
 /// harmless where nothing needs its dwords, and those programs must keep translating as
 /// they did.
 pub(super) fn with_measured_descriptors<R>(f: impl FnOnce() -> R) -> R {
-    let was = MEASURED.replace(true);
-    let r = f();
-    MEASURED.set(was);
-    r
+    crate::with_translation_setting(&MEASURED, true, f)
 }
 
 thread_local! {
@@ -3136,10 +3227,7 @@ pub(super) fn with_kills_going_on<R>(f: impl FnOnce() -> R) -> R {
 /// depth-tested before it runs (a killed pixel must not write depth or
 /// stencil). Every other translation is as before.
 pub(super) fn with_quad_mask<R>(f: impl FnOnce() -> R) -> R {
-    let was = QUAD_MASK.replace(true);
-    let r = f();
-    QUAD_MASK.set(was);
-    r
+    crate::with_translation_setting(&QUAD_MASK, true, f)
 }
 
 /// Runs `f` with console wave64 compute programs lowered as for a host of 64-lane waves and
@@ -3148,10 +3236,26 @@ pub(super) fn with_quad_mask<R>(f: impl FnOnce() -> R) -> R {
 /// For the program as the console runs it (every branch on a lane mask taken by the wave,
 /// [`crate::structure::structure_wide`]); other programs are refused by the rewrite.
 pub(super) fn with_lane_pairs<R>(f: impl FnOnce() -> R) -> R {
-    let was = LANE_PAIRS.replace(true);
-    let r = f();
-    LANE_PAIRS.set(was);
-    r
+    crate::with_translation_setting(&LANE_PAIRS, true, f)
+}
+
+#[cfg(all(test, panic = "unwind"))]
+#[test]
+fn a_panicking_translation_restores_the_workers_modes() {
+    let modes = || {
+        [QUAD_MASK.get(), LANE_PAIRS.get(), LOCAL_WAVES.get(), LOCAL_ANY.get(), IDLE_LDS_READS.get()]
+    };
+    assert_eq!(modes(), [false; 5]);
+    with_idle_lds_reads(true, || {
+        let failed = std::panic::catch_unwind(|| {
+            with_idle_lds_reads(false, || {
+                with_quad_mask(|| with_lane_pairs(|| with_local_waves_any(|| panic!("failed translation"))))
+            });
+        });
+        assert!(failed.is_err());
+        assert_eq!(modes(), [false, false, false, false, true]);
+    });
+    assert_eq!(modes(), [false; 5]);
 }
 
 /// Whether an instruction of this name samples with implicit derivatives, which the console
@@ -5699,13 +5803,9 @@ impl<'a> Lower<'a> {
         let op = v.src.get(k).ok_or("a missing operand")?;
         let mut x = self.src_bits(inst, k, op)?;
         let c = self.cur;
-        if v.abs >> k & 1 != 0 {
-            let m = self.s.m.i32(0x7FFF_FFFF);
-            x = self.s.m.bin(c, Bin::And, x, m);
-        }
-        if v.neg >> k & 1 != 0 {
-            let m = self.s.m.i32(0x8000_0000);
-            x = self.s.m.bin(c, Bin::Xor, x, m);
+        if let Some((op, mask)) = sign_mask(v.abs >> k & 1 != 0, v.neg >> k & 1 != 0) {
+            let m = self.s.m.i32(mask);
+            x = self.s.m.bin(c, op, x, m);
         }
         Ok(x)
     }
@@ -12354,13 +12454,9 @@ impl<'a> Lower<'a> {
             _ => return Err("a 64-bit float operand"),
         };
         let c = self.cur;
-        if v.abs >> k & 1 != 0 {
-            let mask = self.s.m.i32(0x7FFF_FFFF);
-            hi = self.s.m.bin(c, Bin::And, hi, mask);
-        }
-        if v.neg >> k & 1 != 0 {
-            let sign = self.s.m.i32(0x8000_0000);
-            hi = self.s.m.bin(c, Bin::Xor, hi, sign);
+        if let Some((op, mask)) = sign_mask(v.abs >> k & 1 != 0, v.neg >> k & 1 != 0) {
+            let m = self.s.m.i32(mask);
+            hi = self.s.m.bin(c, op, hi, m);
         }
         Ok((lo, hi))
     }
@@ -13919,6 +14015,56 @@ impl<'a> Lower<'a> {
         self.s.m.bin(c, Bin::Or, old, x)
     }
 
+    /// #1246 (aptenstudio via startRED). At a block corner n * (1 / width)
+    /// the shadow pyramid wants texel n. A rounding point sampler rounds to a
+    /// subtexel grid before truncating. Move the two spatial coordinates by
+    /// half a 1/256-texel step at the selected mip to cover the lower edge.
+    fn round_shadow_point(&mut self, h: V, lod: V, sampler: &Source, xy: &mut [V]) {
+        let Source::Constant(words) = sampler else { return };
+        let [w0, w1, w2, w3, ..] = words[..] else { return };
+        // Truncate bit, non-point magnification/minification, or a mip
+        // filter other than none/point. Linear mips have no single step.
+        if w0 & (1 << 27) != 0 || w2 >> 20 & 0xf != 0 || w2 >> 26 & 3 > 1 {
+            return;
+        }
+        let s = super::StaticSampler::from_words([w0, w1, w2, w3]);
+        let (c, i32t, f32t) = (self.cur, self.s.t.i32, self.s.t.f32);
+        let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+        let zero = self.s.m.i32(0);
+        let one = self.s.m.i32(1);
+        let base = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, zero]);
+        let d = if s.min_lod == 0.0 && s.max_lod == 0.0 {
+            base
+        } else {
+            // Match the static sampler's point mip selection for the size
+            // query only. SampleLevel still gets the original, unmodified LOD.
+            let bias = self.s.m.f32(s.mip_lod_bias.to_bits());
+            let biased = self.s.m.bin(c, Bin::Add, lod, bias);
+            let hi = self.s.m.f32(s.max_lod.to_bits());
+            let lo = self.s.m.f32(s.min_lod.to_bits());
+            let level = self.binary(36, biased, hi); // FMin
+            let level = self.binary(35, level, lo); // FMax
+            let half = self.s.m.f32(0.5f32.to_bits());
+            let level = self.s.m.bin(c, Bin::Add, level, half);
+            let mip = self.s.m.cast(c, Cast::FpToUi, level, i32t);
+            // Bound to the SRV. A null descriptor can report zero levels
+            // and zero dimensions, so guard both subtraction and division.
+            let levels = self.s.m.extract(c, base, 3);
+            let levels = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[levels, one]);
+            let last = self.s.m.bin(c, Bin::Sub, levels, one);
+            let mip = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[mip, last]);
+            self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip])
+        };
+        let step = self.s.m.f32((1.0f32 / 512.0).to_bits());
+        for (axis, coord) in xy.iter_mut().enumerate() {
+            let n = self.s.m.extract(c, d, axis as u32);
+            let n = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[n, one]);
+            let n = self.s.m.cast(c, Cast::UiToFp, n, f32t);
+            let by = self.s.m.bin(c, Bin::SDiv, step, n);
+            *coord = self.s.m.bin(c, Bin::Add, *coord, by);
+        }
+    }
+
     fn image(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
         let Fields::Image {
             data,
@@ -14498,10 +14644,11 @@ impl<'a> Lower<'a> {
                     let width = self.s.m.extract(c, d, 0);
                     let width = self.s.m.cast(c, Cast::UiToFp, width, self.s.t.f32);
                     let texels = self.s.m.bin(c, Bin::Mul, longer, width);
-                    // DXIL unary opcode 23 (`Log`) is base-2 log (`log2`); a
-                    // length of 0 gives minus infinity, which the sampler
-                    // clamps to level 0.
+                    // DXIL Log is base 2. A zero gradient gives -infinity.
                     let lod = self.unary(23, texels);
+                    // SampleLevel has no minimum-LOD argument. Apply the
+                    // image_sample_d_cl floor in mip levels, after log2.
+                    let lod = if has_cl { self.binary(35, lod, clamp) } else { lod };
                     args.extend(&os);
                     args.push(lod);
                     Some(("sampleLevel.f32", 62))
@@ -14535,7 +14682,16 @@ impl<'a> Lower<'a> {
                 62 => {
                     let lod = if name == "image_sample_l" {
                         let x = addr_packed(self, coord_base, coords)?;
-                        to_float(self, x)
+                        let lod = to_float(self, x);
+                        if matches!(kind, 2 | 7)
+                            && !*unorm
+                            && self.x.native.stage == HwStage::Cs
+                            && super::by_hash::current_lowering().rounded_points
+                        {
+                            // [texture, sampler, u, v, ...]. Preserve any array slice.
+                            self.round_shadow_point(h, lod, ss, &mut args[2..4]);
+                        }
+                        lod
                     } else {
                         self.s.m.f32(0)
                     };
@@ -15570,6 +15726,7 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        let mut distances = None;
         for ch in 0..4u8 {
             let Some(value) = e.values[usize::from(ch)] else {
                 continue;
@@ -15608,21 +15765,8 @@ impl<'a> Lower<'a> {
                     // shortcut: without the misc vector (point size, render
                     // target or viewport index) pos1 and pos2 carry the clip
                     // then cull distances, in semantic order.
-                    if outputs.iter().any(|o| matches!(o.kind, 4 | 5)) {
-                        return Err("render-target or viewport index exports");
-                    }
-                    let mut dists: Vec<usize> = (0..outputs.len())
-                        .filter(|&i| matches!(outputs[i].kind, 6 | 7))
-                        .collect();
-                    dists.sort_by_key(|&i| (outputs[i].kind, outputs[i].index));
-                    let flat: Vec<(usize, u8)> = dists
-                        .iter()
-                        .flat_map(|&i| (0..outputs[i].cols).map(move |c| (i, c)))
-                        .collect();
-                    // Channels past the distances the signature declares are
-                    // ones the clipper does not enable (`PA_CL_VS_OUT_CNTL`).
-                    let k = usize::from(n - 1) * 4 + usize::from(ch);
-                    flat.get(k).copied()
+                    let channels = distances.get_or_insert_with(|| distance_channels(outputs, n));
+                    (*channels)?[usize::from(ch)]
                 }
                 Target::Position(_) => return Err("clip, cull or point-size exports"),
                 Target::Primitive => return Err("a primitive export"),
@@ -16694,6 +16838,19 @@ mod rcp_tests {
 #[cfg(test)]
 mod color_output_tests {
     use super::*;
+
+    #[test]
+    fn distance_channels_follow_semantic_order_across_position_exports() {
+        let element = |kind, index, cols| SigElement {
+            name: String::new(), index, kind, comp: 9, interp: 0,
+            row: None, col: 0, cols, usage: 0, half: false,
+        };
+        let mut outputs = vec![element(7, 0, 3), element(6, 1, 2), element(3, 0, 4), element(6, 0, 1)];
+        assert_eq!(distance_channels(&outputs, 1).unwrap(), [Some((3, 0)), Some((1, 0)), Some((1, 1)), Some((0, 0))]);
+        assert_eq!(distance_channels(&outputs, 2).unwrap(), [Some((0, 1)), Some((0, 2)), None, None]);
+        outputs.push(element(5, 0, 1));
+        assert!(distance_channels(&outputs, 1).is_err());
+    }
 
     fn routes(rows: &[u32], cb_shader_mask: u32, slots: &[u8]) -> [Option<usize>; 8] {
         let stage = StageIo::Ps {

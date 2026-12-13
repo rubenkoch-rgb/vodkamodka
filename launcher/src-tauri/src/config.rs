@@ -89,10 +89,13 @@ pub struct LaunchOptions {
     pub dlss_preset: String,
     pub dlss_int8: String,
     pub rt: String,
+    pub auto_mip_bias: bool,
     pub mip_bias: Option<f32>,
+    pub anisotropy: String,
     pub subrender_workers: u8,
     pub lazy_pipelines: bool,
     pub prepare_mode: String,
+    pub shader_workers: Option<u8>,
     pub perf_overlay: bool,
     pub hide_pipeline_banner: bool,
     pub auto_minimize: bool,
@@ -103,6 +106,7 @@ pub struct LaunchOptions {
     pub vsync: bool,
     pub async_compute: bool,
     pub weather_fix: bool,
+    pub water_resolve: bool,
     pub gpu_crash_diagnostics: bool,
     #[serde(flatten, with = "ds_input")]
     pub ds_input: PlayStationInput,
@@ -111,6 +115,7 @@ pub struct LaunchOptions {
     pub ds_lightbar: String,
     pub ds_haptics: bool,
     pub dstorage_cache_gb: Option<u64>,
+    pub frame_generation_ui: bool,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
 }
@@ -129,10 +134,13 @@ impl Default for LaunchOptions {
             dlss_preset: DEFAULT.into(),
             dlss_int8: "off".into(),
             rt: "hardware".into(),
+            auto_mip_bias: false,
             mip_bias: None,
+            anisotropy: DEFAULT.into(),
             subrender_workers: 8,
             lazy_pipelines: false,
             prepare_mode: "full".into(),
+            shader_workers: None,
             perf_overlay: false,
             hide_pipeline_banner: false,
             auto_minimize: true,
@@ -143,6 +151,7 @@ impl Default for LaunchOptions {
             vsync: false,
             async_compute: true,
             weather_fix: false,
+            water_resolve: false,
             gpu_crash_diagnostics: false,
             ds_input: PlayStationInput::Auto,
             ds_triggers: true,
@@ -150,6 +159,7 @@ impl Default for LaunchOptions {
             ds_lightbar: "dynamic".into(),
             ds_haptics: true,
             dstorage_cache_gb: None,
+            frame_generation_ui: false,
             use_mfg_unlocker: true,
             mfg_unlocker: PathBuf::new(),
         }
@@ -384,8 +394,16 @@ impl Config {
             "Mip bias must be a finite number"
         );
         ensure!(
+            matches!(options.anisotropy.as_str(), "default" | "2" | "4" | "8" | "16"),
+            "Choose Default, 2×, 4×, 8× or 16× for anisotropic filtering."
+        );
+        ensure!(
             matches!(options.prepare_mode.as_str(), "full" | "balanced" | "fast"),
             "Choose a supported shader preparation mode"
+        );
+        ensure!(
+            options.shader_workers.is_none_or(|n| (1..=8).contains(&n)),
+            "Choose 1 to 8 shader threads or leave blank for Auto."
         );
         ensure!(
             (5..=8).contains(&options.subrender_workers),
@@ -492,6 +510,8 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
         "larpExe" => {
             ensure!(
                 absolute(path)?.is_file()
+                    // Play and Prepare Shaders both invoke the core, never the title directly.
+                    && !path.file_name().is_some_and(|name| name.eq_ignore_ascii_case(GAME_EXE))
                     && path
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
@@ -614,6 +634,86 @@ mod tests {
     }
 
     #[test]
+    fn frame_generation_ui_defaults_off_independently_of_the_unlocker() {
+        let mut config: Config = serde_json::from_str(r#"{"launch":{"useMfgUnlocker":false}}"#).unwrap();
+        assert!(!config.launch.frame_generation_ui);
+        config.launch.frame_generation_ui = true;
+        let saved = serde_json::to_value(&config).unwrap();
+        assert_eq!(saved["launch"]["frameGenerationUi"], true);
+        let restored = serde_json::from_value::<Config>(saved).unwrap();
+        assert!(restored.launch.frame_generation_ui);
+        assert!(!restored.launch.use_mfg_unlocker);
+    }
+
+    #[test]
+    fn automatic_mip_bias_preserves_the_saved_manual_offset() {
+        let mut config: Config = serde_json::from_str(r#"{"launch":{"mipBias":-0.5}}"#).unwrap();
+        assert!(!config.launch.auto_mip_bias);
+        for enabled in [true, false] {
+            config.launch.auto_mip_bias = enabled;
+            config.validate().unwrap();
+            let saved = serde_json::to_value(&config).unwrap();
+            assert_eq!(saved["launch"]["autoMipBias"], enabled);
+            config = serde_json::from_value(saved).unwrap();
+            assert_eq!(config.launch.auto_mip_bias, enabled);
+            assert_eq!(config.launch.mip_bias, Some(-0.5));
+        }
+    }
+
+    #[test]
+    fn anisotropy_round_trips_supported_levels_independently_of_mip_bias() {
+        let mut config: Config = serde_json::from_str(r#"{"launch":{"mipBias":-0.5}}"#).unwrap();
+        assert_eq!(config.launch.anisotropy, DEFAULT);
+        for value in ["2", "4", "8", "16", DEFAULT] {
+            config.launch.anisotropy = value.into();
+            config.validate().unwrap();
+            let saved = serde_json::to_value(&config).unwrap();
+            assert_eq!(saved["launch"]["anisotropy"], value);
+            let restored = serde_json::from_value::<Config>(saved).unwrap();
+            assert_eq!(restored.launch.anisotropy, value);
+            assert_eq!(restored.launch.mip_bias, Some(-0.5));
+        }
+        for invalid in ["", "0", "1", "3", "8x", "32"] {
+            config.launch.anisotropy = invalid.into();
+            assert!(config.validate().is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn water_resolve_is_opt_in_for_new_and_existing_settings() {
+        assert!(!LaunchOptions::default().water_resolve);
+        let mut config: Config = serde_json::from_str(r#"{"launch":{"weatherFix":true}}"#).unwrap();
+        assert!(!config.launch.water_resolve);
+        for enabled in [true, false] {
+            config.launch.water_resolve = enabled;
+            let saved = serde_json::to_value(&config).unwrap();
+            assert_eq!(saved["launch"]["waterResolve"], enabled);
+            let restored = serde_json::from_value::<Config>(saved).unwrap();
+            assert_eq!(restored.launch.water_resolve, enabled);
+            assert!(restored.launch.weather_fix);
+        }
+    }
+
+    #[test]
+    fn shader_workers_default_to_auto_and_only_allow_one_to_eight() {
+        let mut config: Config = serde_json::from_str(r#"{"launch":{"subrenderWorkers":6}}"#).unwrap();
+        assert_eq!(config.launch.shader_workers, None);
+        for workers in [Some(1), Some(5), Some(8), None] {
+            config.launch.shader_workers = workers;
+            config.validate().unwrap();
+            let saved = serde_json::to_value(&config).unwrap();
+            assert_eq!(saved["launch"]["shaderWorkers"], serde_json::json!(workers));
+            let restored = serde_json::from_value::<Config>(saved).unwrap();
+            assert_eq!(restored.launch.shader_workers, workers);
+            assert_eq!(restored.launch.subrender_workers, 6);
+        }
+        for n in [0, 9, 255] {
+            config.launch.shader_workers = Some(n);
+            assert!(config.validate().is_err());
+        }
+    }
+
+    #[test]
     fn dlss_int8_defaults_to_off_and_validates_modes() {
         let mut config: Config =
             serde_json::from_str(r#"{"launch": {"dlssPreset": "K"}}"#).unwrap();
@@ -679,6 +779,22 @@ mod tests {
         .unwrap();
         let loaded = Config::load(dir.path()).unwrap();
         assert_eq!(loaded.launch.rt, "hardware");
+    }
+
+    #[test]
+    fn the_title_executable_cannot_be_used_as_the_shader_or_game_runner() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [GAME_EXE.to_owned(), GAME_EXE.to_ascii_uppercase()] {
+            let exe = dir.path().join(name);
+            fs::write(&exe, b"game").unwrap();
+            assert!(validate_path("larpExe", &exe).unwrap_err().to_string().contains("vodka.exe"));
+        }
+        validate_path("gameDir", dir.path()).unwrap();
+        for name in ["vodka.exe", "larp.exe", "custom-vodka.EXE"] {
+            let exe = dir.path().join(name);
+            fs::write(&exe, b"core").unwrap();
+            validate_path("larpExe", &exe).unwrap();
+        }
     }
 
     #[test]

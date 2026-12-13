@@ -16,6 +16,7 @@ const formattedMessages: readonly [RegExp, string][] = [
   [/^(.+) running: its overlay can crash Frame Generation or cost frames\. Close it if you have problems\.$/, '{0} running: its overlay can crash Frame Generation or cost frames. Close it if you have problems.'],
   [/\b(\d+) GB RAM: 16 GB or more is needed; keep the pagefile System Managed and close other apps\./, '{0} GB RAM: 16 GB or more is needed; keep the pagefile System Managed and close other apps.'],
   [/\b(\d+) GB RAM\./, '{0} GB RAM.'],
+  [/Only (\d+) GB free on ([A-Z]:|%LOCALAPPDATA%\\[A-Za-z0-9\\]+), where your graphics driver may cache shaders\. Keep at least 10 GB free\./, 'Only {0} GB free on {1}, where your graphics driver may cache shaders. Keep at least 10 GB free.'],
   [/Only (\d+) GB free on the shader cache drive: keep at least 20 GB free\.$/, 'Only {0} GB free on the shader cache drive: keep at least 20 GB free.'],
   [/\b(\d+) GB free on the shader cache drive\.$/, '{0} GB free on the shader cache drive.'],
   [/^Fetching checksums for v([^\s]+)…$/, 'Fetching checksums for v{0}…'],
@@ -44,13 +45,20 @@ const formattedMessages: readonly [RegExp, string][] = [
 
 export function backendText(source: string): string {
   if (getLanguage() === 'en') return source
+  if (source === 'Select the VODKA executable (vodka.exe)') return t('Select {0}', t('VODKA Core (vodka.exe)'))
   const singleKey = /^([A-Za-z0-9_]+) accepts only one key\. Remove extra bindings before saving\.$/.exec(source)
   if (singleKey) return t('{0}: {1}', singleKey[1], t('Keep only one key for this action.'))
   if (/^Could not read a valid header from .*\. Check the game folder and verify the executable\.$/.test(source)) {
     return t('Check the game folder and verify the executable.')
   }
-  if (source.endsWith(' · AMD Radeon (Experimental)')) {
-    return source.replace(/AMD Radeon \(Experimental\)$/, () => t('AMD Radeon (Experimental)'))
+  // PC Setup may report more than one missing capability for the same adapter.
+  const gpuNotes = [
+    'AMD Radeon (Experimental)',
+    'This GPU reports no mesh shaders. Parts of the world may be invisible.',
+    'This GPU lacks DXR 1.1. Some surfaces may appear dark.',
+  ]
+  if (gpuNotes.some(note => source.endsWith(' · ' + note))) {
+    return source.split(' · ').map(part => gpuNotes.includes(part) ? t(part) : part).join(' · ')
   }
   const download = /^Could not download (.+)\. (HTTP error (\d{3})\.|Certificate verification failed\.|Connection timed out\.|DNS lookup failed\.|Connection failed\.|Network request failed\.)$/.exec(source)
   if (download) {

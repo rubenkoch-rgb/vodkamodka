@@ -107,6 +107,7 @@ pub struct Bindings {
     pub keyboard_driving: bool,
     pub vehicle_auto_center: String,
     pub native_actions: bool,
+    pub auto_pad_layout: bool,
     pub wheel_weapon_switch: bool,
     pub sprint_mode: String,
     pub keys: BTreeMap<String, Vec<String>>,
@@ -174,6 +175,7 @@ impl Default for Bindings {
             keyboard_driving: true,
             vehicle_auto_center: "auto".to_owned(),
             native_actions: true,
+            auto_pad_layout: true,
             wheel_weapon_switch: true,
             sprint_mode: "tap".to_owned(),
             keys,
@@ -181,14 +183,56 @@ impl Default for Bindings {
     }
 }
 
-pub fn resolve_path(bindings: &Path, game_dir: &Path, base: &Path) -> PathBuf {
+const FILE: &str = "bindings.ini";
+
+/// The bindings file used when Settings names none: the game folder's, or the
+/// data folder's when only that one is there. Play makes the defaults in the
+/// data folder when it cannot write the game folder, so the Keybinds tab has to
+/// look there too or it edits a file the game never reads.
+pub fn default_path(game_dir: &Path, data_dir: &Path) -> PathBuf {
+    let in_game = game_dir.join(FILE);
+    if in_game.is_file() || data_dir.as_os_str().is_empty() {
+        return in_game;
+    }
+    let in_data = data_dir.join(FILE);
+    if in_data.is_file() { in_data } else { in_game }
+}
+
+pub fn resolve_path(bindings: &Path, game_dir: &Path, data_dir: &Path, base: &Path) -> PathBuf {
     if !bindings.as_os_str().is_empty() {
         return bindings.to_owned();
     }
     if !game_dir.as_os_str().is_empty() {
-        return game_dir.join("bindings.ini");
+        return default_path(game_dir, data_dir);
     }
-    base.join("bindings.ini")
+    base.join(FILE)
+}
+
+/// Runs `write` (a save or a reset) on the file [`resolve_path`] gives. When
+/// that is the default file and it cannot be made in the game folder (a
+/// read-only folder), `write` runs on the data folder's file instead, as Play
+/// falls back. An existing file that cannot be written still reports its error.
+pub fn write_resolved(
+    bindings: &Path,
+    game_dir: &Path,
+    data_dir: &Path,
+    base: &Path,
+    write: impl Fn(&Path) -> Result<BindingsPayload>,
+) -> Result<BindingsPayload> {
+    let target = resolve_path(bindings, game_dir, data_dir, base);
+    let error = match write(&target) {
+        Ok(payload) => return Ok(payload),
+        Err(error) => error,
+    };
+    let default_in_game = bindings.as_os_str().is_empty()
+        && !game_dir.as_os_str().is_empty()
+        && !data_dir.as_os_str().is_empty();
+    let fallback = data_dir.join(FILE);
+    if !default_in_game || target.is_file() || fallback == target {
+        return Err(error);
+    }
+    // The first error says why the game folder was refused.
+    write(&fallback).map_err(|_| error)
 }
 
 fn parse_flag(input: &str) -> Option<bool> {
@@ -370,6 +414,7 @@ fn parse_with_extras(text: &str, mut keep: impl FnMut(&str)) -> Result<Bindings>
         keyboard_driving: defaults.keyboard_driving,
         vehicle_auto_center: defaults.vehicle_auto_center.clone(),
         native_actions: defaults.native_actions,
+        auto_pad_layout: defaults.auto_pad_layout,
         wheel_weapon_switch: defaults.wheel_weapon_switch,
         sprint_mode: "tap".to_owned(),
         keys: ACTION_KEYS
@@ -451,6 +496,11 @@ fn parse_with_extras(text: &str, mut keep: impl FnMut(&str)) -> Result<Bindings>
                 .to_owned();
             continue;
         }
+        if key.eq_ignore_ascii_case("AutoPadLayout") || key.eq_ignore_ascii_case("auto_pad_layout") {
+            b.auto_pad_layout = parse_flag(val)
+                .with_context(|| format!("bindings.ini line {line_no}: invalid AutoPadLayout"))?;
+            continue;
+        }
         if key.eq_ignore_ascii_case("NativeActions") || key.eq_ignore_ascii_case("native_actions") {
             b.native_actions = parse_flag(val)
                 .with_context(|| format!("bindings.ini line {line_no}: invalid NativeActions"))?;
@@ -511,6 +561,9 @@ fn parse_with_extras(text: &str, mut keep: impl FnMut(&str)) -> Result<Bindings>
     // Existing files can already use N for a different action. Keep that
     // key and serialize Horn = none instead of masking it on the next save.
     let horn_key_taken = b.keys.values().flatten().any(|key| key == "N" || key == "0x4E");
+    // The game reads a missing Focus line as CapsLock alone. Never add the
+    // default file's Mouse4 to Focus when the file gives it to another action.
+    let focus_mouse_taken = b.keys.values().flatten().any(|key| key == "Mouse4" || key == "0x05");
     let pitch_explicit = seen_actions.contains("AircraftPitchForward") || seen_actions.contains("AircraftPitchBack");
     for &action in BACKFILL_ACTIONS {
         if pitch_explicit && matches!(action, "AircraftPitchForward" | "AircraftPitchBack") {
@@ -522,7 +575,11 @@ fn parse_with_extras(text: &str, mut keep: impl FnMut(&str)) -> Result<Bindings>
         if !seen_actions.contains(action)
             && let Some(def_keys) = defaults.keys.get(action)
         {
-            b.keys.insert(action.to_owned(), def_keys.clone());
+            let mut keys = def_keys.clone();
+            if action == "Focus" && focus_mouse_taken {
+                keys.retain(|key| key != "Mouse4");
+            }
+            b.keys.insert(action.to_owned(), keys);
         }
     }
     Ok(b)
@@ -601,6 +658,7 @@ pub fn format_ini(b: &Bindings) -> String {
     out.push_str(&format!("KeyboardDriving = {}\n", u8::from(b.keyboard_driving)));
     out.push_str(&format!("VehicleAutoCenter = {}\n", b.vehicle_auto_center));
     out.push_str(&format!("NativeActions = {}\n", u8::from(b.native_actions)));
+    out.push_str(&format!("AutoPadLayout = {}\n", u8::from(b.auto_pad_layout)));
     out.push_str(&format!("WheelWeaponSwitch = {}\n", u8::from(b.wheel_weapon_switch)));
 
     let write_action = |out: &mut String, action: &str, write_none: bool| {
@@ -681,18 +739,34 @@ pub fn load(path: &Path) -> Result<BindingsPayload> {
 }
 
 pub fn save(path: &Path, bindings: Bindings) -> Result<BindingsPayload> {
+    save_checked(path, bindings, None)
+}
+
+pub fn save_checked(
+    path: &Path,
+    bindings: Bindings,
+    expected: Option<&Bindings>,
+) -> Result<BindingsPayload> {
     let mut clean = validate_and_normalize(bindings)?;
     // Preserve sections and unknown assignments from disk without exposing
     // arbitrary INI lines as writable fields in the frontend payload.
     let mut extras = String::new();
     let original = settings::read_optional(path)?;
+    let mut on_disk = parse_with_extras(&original, |line| {
+        extras.push_str(line);
+        extras.push('\n');
+    })?;
+    // F10 can change any binding while the launcher is open. Compare only
+    // editor-owned fields, preserving the switch and extra lines from disk.
     if !original.is_empty() {
-        let on_disk = parse_with_extras(&original, |line| {
-            extras.push_str(line);
-            extras.push('\n');
-        })?;
-        // The user may have edited the switch while the Keybinds tab was open.
         clean.enabled = on_disk.enabled;
+    }
+    if let Some(expected) = expected {
+        on_disk.enabled = expected.enabled;
+        ensure!(
+            &on_disk == expected,
+            "bindings.ini changed outside the launcher. Your changes were not saved. Reload the file and try again."
+        );
     }
     write_bindings(path, clean, &extras)
 }
@@ -750,6 +824,58 @@ mod tests {
         assert!(text.contains("Enabled = 1"));
         let parsed = parse(&text).expect("default ini should parse cleanly");
         assert_eq!(parsed, def);
+    }
+
+    #[test]
+    fn stale_launcher_edit_keeps_live_controls_until_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let initial = load(&path).unwrap().bindings;
+        let mut edited = initial.clone();
+        edited.sensitivity = 0.21;
+        let live = "A = Enter\nRB = Q, Mouse4\nAimSensitivity = 0.002\n";
+        fs::write(&path, live).unwrap();
+        let err = save_checked(&path, edited, Some(&initial)).unwrap_err();
+        assert!(err.to_string().contains("changed outside the launcher"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), live);
+
+        let reloaded = load(&path).unwrap().bindings;
+        let mut retry = reloaded.clone();
+        retry.sensitivity = 0.21;
+        let saved = save_checked(&path, retry, Some(&reloaded)).unwrap();
+        assert_eq!(saved, load(&path).unwrap());
+        assert_eq!(saved.bindings.keys["RB"], ["Q", "Mouse4"]);
+        assert_eq!(saved.bindings.keys["Focus"], ["CapsLock"]);
+        assert_eq!(saved.bindings.aim_sensitivity, 0.002);
+        assert_eq!(saved.bindings.sensitivity, 0.21);
+
+        // A later in-game edit to a single scalar is also a conflict.
+        let mut live = saved.bindings.clone();
+        live.invert_y = !live.invert_y;
+        fs::write(&path, format_ini(&live)).unwrap();
+        assert!(save_checked(&path, saved.bindings.clone(), Some(&saved.bindings)).is_err());
+        assert_eq!(load(&path).unwrap().bindings, live);
+    }
+
+    #[test]
+    fn checked_edits_accept_new_defaults_and_preserve_unowned_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let initial = load(&path).unwrap().bindings;
+        let mut first = initial.clone();
+        first.keys.insert("A".into(), vec!["Enter".into()]);
+        let saved = save_checked(&path, first, Some(&initial)).unwrap();
+
+        let mut disk = saved.bindings.clone();
+        disk.enabled = false;
+        fs::write(&path, format_ini(&disk) + "[Extension]\nCustomValue = 7\n").unwrap();
+        let mut next = saved.bindings.clone();
+        next.invert_y = true;
+        let updated = save_checked(&path, next, Some(&saved.bindings)).unwrap();
+        assert!(!updated.bindings.enabled);
+        assert!(updated.bindings.invert_y);
+        assert!(fs::read_to_string(&path).unwrap().contains("[Extension]\nCustomValue = 7"));
+        assert_eq!(updated, load(&path).unwrap());
     }
 
     #[test]
@@ -849,6 +975,51 @@ mod tests {
         }
         assert_eq!(parse("Y = N\nHorn = P").unwrap().keys["Horn"], ["P"]);
         assert_eq!(parse("Y = N\nHorn = N").unwrap().keys["Horn"], ["N"]);
+    }
+
+    #[test]
+    fn legacy_focus_does_not_take_an_existing_key() {
+        // The game reads a file that has actions but no Focus line as
+        // Focus = CapsLock only (crates/larp-hle gameinput/mnk.rs
+        // `decode_bindings`: `focus: vec![0x14]`), so a Mouse4 that such a
+        // file gives to another action does one thing in game. Saving writes
+        // the Focus line, so loading must not add Mouse4 to it.
+        for action in ["RB = Q, Mouse4", "LB = mouse4", "Y = 0x05", "Headlights = XButton1"] {
+            let parsed = parse(action).unwrap();
+            assert_eq!(parsed.keys["Focus"], ["CapsLock"], "{action}");
+            let saved = format_ini(&validate_and_normalize(parsed.clone()).unwrap());
+            assert!(saved.contains("\nFocus = CapsLock\n"), "{action}: {saved}");
+            assert_eq!(parse(&saved).unwrap().keys, parsed.keys, "{action}");
+        }
+        // An explicit choice is honoured, shared key included.
+        assert_eq!(parse("RB = Mouse4\nFocus = Mouse4").unwrap().keys["Focus"], ["Mouse4"]);
+    }
+
+    #[test]
+    fn auto_pad_layout_round_trips_between_ini_and_launcher_without_changing_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let keys = "LS = Shift\nA = Space, Enter\nB = Ctrl, Backspace\nX = R, X\n";
+        fs::write(&path, keys).unwrap();
+        let initial = load(&path).unwrap().bindings;
+        let mut ui = serde_json::to_value(&initial).unwrap();
+        assert_eq!(ui["autoPadLayout"], true);
+        ui["autoPadLayout"] = false.into();
+        let edited = serde_json::from_value(ui).unwrap();
+        let saved = save_checked(&path, edited, Some(&initial)).unwrap();
+        assert_eq!(saved.bindings.keys, initial.keys);
+        assert_eq!(saved, load(&path).unwrap());
+        assert!(fs::read_to_string(&path).unwrap().contains("\nAutoPadLayout = 0\n"));
+
+        fs::write(&path, format!("auto_pad_layout = Off\n{keys}")).unwrap();
+        let alias = load(&path).unwrap().bindings;
+        assert_eq!(alias, saved.bindings);
+        save_checked(&path, initial.clone(), Some(&alias)).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\nAutoPadLayout = 1\n"));
+        assert!(!text.contains("auto_pad_layout"));
+        assert_eq!(load(&path).unwrap().bindings, initial);
+        assert!(parse("AutoPadLayout = invalid").is_err());
     }
 
     #[test]
@@ -996,5 +1167,128 @@ mod tests {
         assert_eq!(parsed.keys["Focus"], vec!["Mouse4"]);
         // Single-key actions: the last row wins, `none` included.
         assert!(parse("Headlights = H\nHeadlights = none\n").unwrap().keys["Headlights"].is_empty());
+    }
+
+    #[test]
+    fn the_default_file_is_the_game_folders_unless_only_the_data_folder_has_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (game, data, base) = (
+            dir.path().join("game"),
+            dir.path().join("data"),
+            dir.path().join("base"),
+        );
+        fs::create_dir_all(&game).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        let none = Path::new("");
+        let (in_game, in_data) = (game.join("bindings.ini"), data.join("bindings.ini"));
+
+        // Neither is there yet: the game folder's, made on the first edit.
+        assert_eq!(resolve_path(none, &game, &data, &base), in_game);
+        // Play made the defaults in the data folder: that is the file to edit.
+        fs::write(&in_data, "A = Enter\n").unwrap();
+        assert_eq!(resolve_path(none, &game, &data, &base), in_data);
+        // The game folder's own file comes first, as it does for Play.
+        fs::write(&in_game, "A = Enter\n").unwrap();
+        assert_eq!(resolve_path(none, &game, &data, &base), in_game);
+
+        // A file chosen in Settings is used as it is, there or not.
+        let chosen = dir.path().join("custom.ini");
+        assert_eq!(resolve_path(&chosen, &game, &data, &base), chosen);
+        // Without a data folder, and without a game folder, as before.
+        fs::remove_file(&in_game).unwrap();
+        assert_eq!(resolve_path(none, &game, none, &base), in_game);
+        assert_eq!(
+            resolve_path(none, none, &data, &base),
+            base.join("bindings.ini")
+        );
+    }
+
+    #[test]
+    fn a_default_file_the_game_folder_refuses_is_written_to_the_data_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let (game, data, base) = (
+            dir.path().join("game"),
+            dir.path().join("data"),
+            dir.path().join("base"),
+        );
+        fs::create_dir_all(&game).unwrap();
+        let none = Path::new("");
+        let (in_game, in_data) = (game.join("bindings.ini"), data.join("bindings.ini"));
+        // A folder of that name stands in for a read-only game folder on every
+        // platform: the file is not there and cannot be made.
+        fs::create_dir(&in_game).unwrap();
+
+        let edited = Bindings {
+            sensitivity: 0.2,
+            ..Bindings::default()
+        };
+        let saved = write_resolved(none, &game, &data, &base, |path| {
+            save_checked(path, edited.clone(), Some(&Bindings::default()))
+        })
+        .unwrap();
+        assert_eq!(saved.path, in_data);
+        assert!(saved.exists);
+        assert_eq!(load(&in_data).unwrap().bindings.sensitivity, 0.2);
+        // From then on it is the file loaded and reset too.
+        assert_eq!(resolve_path(none, &game, &data, &base), in_data);
+        let defaults = write_resolved(none, &game, &data, &base, reset).unwrap();
+        assert_eq!(defaults.path, in_data);
+        assert_eq!(
+            defaults.bindings.sensitivity,
+            Bindings::default().sensitivity
+        );
+
+        // Bindings that do not validate are refused once, with their own error.
+        fs::remove_file(&in_data).unwrap();
+        let invalid = Bindings {
+            sensitivity: -1.0,
+            ..Bindings::default()
+        };
+        let error = write_resolved(none, &game, &data, &base, |path| {
+            save(path, invalid.clone())
+        })
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("sensitivity"), "{error:#}");
+        assert!(!in_data.exists());
+    }
+
+    #[test]
+    fn only_a_missing_default_file_falls_back_to_the_data_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let (game, data, base) = (
+            dir.path().join("game"),
+            dir.path().join("data"),
+            dir.path().join("base"),
+        );
+        fs::create_dir_all(&game).unwrap();
+        let none = Path::new("");
+        let (in_game, in_data) = (game.join("bindings.ini"), data.join("bindings.ini"));
+        let tried = std::cell::RefCell::new(Vec::new());
+        let refuse = |path: &Path| -> Result<BindingsPayload> {
+            tried.borrow_mut().push(path.to_owned());
+            bail!("refused {}", path.display())
+        };
+        let attempts = |bindings: &Path, game: &Path, data: &Path| {
+            tried.borrow_mut().clear();
+            let error = write_resolved(bindings, game, data, &base, refuse).unwrap_err();
+            // The error reported is the first file's.
+            assert!(format!("{error:#}").contains(&tried.borrow()[0].display().to_string()));
+            tried.borrow().clone()
+        };
+
+        // The default file is not there: the game folder, then the data folder.
+        assert_eq!(
+            attempts(none, &game, &data),
+            [in_game.clone(), in_data.clone()]
+        );
+        // It is there but cannot be written: its error is reported, as Play keeps reading it.
+        fs::write(&in_game, "A = Enter\n").unwrap();
+        assert_eq!(attempts(none, &game, &data), [in_game.clone()]);
+        // A file chosen in Settings, and a launcher without a data or game folder: no other file.
+        let chosen = dir.path().join("moved").join("bindings.ini");
+        assert_eq!(attempts(&chosen, &game, &data), [chosen.clone()]);
+        fs::remove_file(&in_game).unwrap();
+        assert_eq!(attempts(none, &game, none), [in_game.clone()]);
+        assert_eq!(attempts(none, none, &data), [base.join("bindings.ini")]);
     }
 }

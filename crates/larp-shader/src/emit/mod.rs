@@ -104,7 +104,7 @@ mod widen_tests;
 #[cfg(test)]
 mod partial_wave_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, rules_for};
+pub use by_hash::{code_key, enable_shadow_lane_pairs, rules_for, water_resolve_enabled, water_resolve_for};
 pub mod sites;
 mod container;
 mod counted;
@@ -742,10 +742,10 @@ fn kills_go_on_default_for(is_amd: bool, rdna2: bool) -> bool {
 /// Whether the PCI device id `device` of an AMD (`0x1002`) adapter is an RDNA 2 card (RX 6000,
 /// discrete), by the ranges Linux's `amdgpu` lists for its chips: Navi 21 (`0x73A0`-`0x73BF`),
 /// Navi 22 (`0x73C0`-`0x73DF`), Navi 23 (`0x73E0`-`0x73FF`) and Navi 24 (`0x7420`-`0x743F`).
-/// RDNA 3 begins at `0x7440` (Navi 31). The RDNA 2 graphics of APUs (Van Gogh, Rembrandt,
+/// Exclude Navi 33's `0x73F0` (gfx1102 in AMD GPUOpen's device_info). The RDNA 2 graphics of APUs (Van Gogh, Rembrandt,
 /// Raphael, Mendocino) are not counted.
 pub fn rdna2_device(device: u32) -> bool {
-    matches!(device, 0x73A0..=0x73FF | 0x7420..=0x743F)
+    device != 0x73F0 && matches!(device, 0x73A0..=0x73FF | 0x7420..=0x743F)
 }
 
 /// Whether the PCI device id `device` of an AMD (`0x1002`) adapter is an RDNA 4 card (RX 9000,
@@ -903,9 +903,30 @@ fn emit_forms(
     lower::take_live_quads();
     // the rules of this one program, for every form of it tried below
     let _rules = by_hash::enter(by_hash::rules(c));
-    let _hash = by_hash::enter_hash(by_hash::hash(c));
+    let hash = by_hash::hash(c);
+    let _hash = by_hash::enter_hash(hash);
     // and its lowering details by its own hash ([`by_hash::Lowering`])
     let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
+    let mut shader = regular_forms(c, native, p, st, io, res)?;
+    // The stall-guard retry re-enters emit_forms. Compare only once, on
+    // returning to the outer translation with its final guarded result.
+    if let Some(report) = by_hash::shadow_pair_report(hash)
+        && !ir::stall_guard_off()
+    {
+        let paired = try_shadow_pairs(&mut shader, native, p, || lane_pairs(c, native, p));
+        report(hash, paired);
+    }
+    Ok(shader)
+}
+
+fn regular_forms(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
     // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
     // values are the allocation idiom's ([`lower::wave_local`]), before the form that has the
     // two host waves exchange them.
@@ -1415,6 +1436,40 @@ fn corner_index_mask() -> u32 {
     }
 }
 
+// Try the original control flow only for the measured group shape. Pairing
+// itself also rejects group memory, barriers and unsupported lane operations.
+// The host will bind only one shader, using the same interface either way.
+fn try_shadow_pairs(
+    stock: &mut HostShader,
+    native: &NativeProgram,
+    p: &ir::Program,
+    pair: impl FnOnce() -> Result<(HostShader, Option<u32>), ShaderError>,
+) -> bool {
+    let crate::native::StageIo::Cs(cs) = &native.io else { return false };
+    if native.stage != HwStage::Cs || !native.wave64 || cs.threads != [8, 16, 1] || cs.lds_bytes() != 0
+        || p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "s_barrier")
+    {
+        return false;
+    }
+    let Ok((paired, Some(32))) = pair() else { return false };
+    if paired.stage != stock.stage
+        || paired.user_data != stock.user_data
+        || paired.samplers != stock.samplers
+        || paired.static_samplers != stock.static_samplers
+        || paired.root_cbvs != stock.root_cbvs
+        || paired.root_srvs != stock.root_srvs
+        || paired.root_uavs != stock.root_uavs
+        || paired.root_indexed_views != stock.root_indexed_views
+        || paired.half_views != stock.half_views
+        || paired.slot_views != stock.slot_views
+        || paired.constant_reads != stock.constant_reads
+    {
+        return false;
+    }
+    *stock = paired;
+    true
+}
+
 /// A console wave64 compute program for a host of 32-lane waves, exact and without a group
 /// barrier in its body: the program as the console runs it, each host thread running two
 /// console lanes.
@@ -1846,7 +1901,7 @@ mod kills_go_on_tests {
         }
         // RX 5700 XT (RDNA 1), 7900 XTX, 7800 XT, 7600 (RDNA 3), 9070 XT (RDNA 4), Raphael's
         // graphics; the ids just outside the ranges.
-        for other in [0x731F, 0x744C, 0x747E, 0x7480, 0x7550, 0x164E, 0x739F, 0x7400, 0x741F, 0x7440] {
+        for other in [0x731F, 0x744C, 0x747E, 0x7480, 0x73F0, 0x7550, 0x164E, 0x739F, 0x7400, 0x741F, 0x7440] {
             assert!(!rdna2_device(other), "{other:#06x}");
         }
     }

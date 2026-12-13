@@ -21,7 +21,7 @@
 //! checked on disk (`super::blobs::on_disk`), so a missing or deleted blob is
 //! made as before.
 //!
-//! The file, `warm-manifest-v1.bin` beside the blobs: [`MAGIC`], the
+//! Both [`manifest_path`] variants use the same format beside the blobs: [`MAGIC`], the
 //! identity (32 bytes), then records of 32 bytes: the title pipeline's key
 //! and its blob's name, 16 bytes each (both are 32 hex digits). A torn last
 //! record is ignored; of two records of one key the later wins. It is written
@@ -44,6 +44,19 @@ use std::sync::{Mutex, OnceLock};
 use larp_shader::emit::Strips;
 
 const FILE: &str = "warm-manifest-v1.bin";
+const WATER_FILE: &str = "warm-manifest-v1-water.bin";
+
+/// Keep both original paths for default filtering. Bound the alternates
+/// to the four supported minimum levels per water mode (#1314, #1422).
+/// Each index still has to pass the full identity and blob checks.
+fn manifest_path(dir: &Path, water: bool, anisotropy: u32) -> PathBuf {
+    let file = if water { WATER_FILE } else { FILE };
+    match anisotropy {
+        2 | 4 | 8 | 16 => dir.join(format!("{}-af{anisotropy}.bin", file.trim_end_matches(".bin"))),
+        _ => dir.join(file),
+    }
+}
+
 const MAGIC: &[u8; 8] = b"VICMAN01";
 /// The first of the identity's parts: a change of the format or of what a
 /// name follows from changes it.
@@ -64,13 +77,16 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_HEAP_GROW_ONE",
     "LARP_UPLOAD_HEAP_RETAIN",
     "LARP_HOST_RAM_FLOOR_MB",
+    "LARP_STREAM_PRESSURE_MARGIN_PCT",
     "LARP_ASYNC_RESIDENT",
     "LARP_MIPS_READ_POOL",
     "LARP_TEXTURE_ALLOC_INFO_CACHE",
     "LARP_TEXHEAP_FAST_SEARCH",
     "LARP_THIN_PRIORITY",
+    "LARP_DSTORAGE_PRIORITY",
     "LARP_THIN_CORES",
     "LARP_THIN_THREADS",
+    "LARP_SMT_OFF_TUNING",
     "LARP_THIN_EARLY_PRIORITY",
     "LARP_THIN_LARGEST_FIRST",
     "LARP_THIN_TRACE_MS",
@@ -78,6 +94,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PSO_PREBIND",
     "LARP_BG_ECORES",
     "LARP_PIPELINE_BANNER",
+    "LARP_PIPELINE_WORKERS",
     "LARP_IN_WORLD_PIPELINE_WORKERS",
     "LARP_HITCH_MS",
     "LARP_RR_PREWARM_SR",
@@ -86,6 +103,11 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_DRIVER_CACHE_TRIM", "LARP_KEEP_MIN_FREE_MB",
     "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD",
+    // Resource placement and which thread records the same command lists.
+    "LARP_ALIAS_SHARE", "LARP_ALIAS_ISOLATE_R11", "LARP_SHADOW_SLABS", "LARP_DEFER_LISTS",
+    "LARP_UPLOADED_SLAB_REUSE",
+    "LARP_COMMITTED_RT_PLACED_TEST",
+    "LARP_GUARD_RT_DISPATCH",
     "LARP_KEEP_DRAWN_PIPELINES",
     "LARP_KEEP_WORLD_LOAD",
     "LARP_KEPT_MIPS_MB",
@@ -112,6 +134,12 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_NO_TEARING",
     "LARP_PERF_OVERLAY",
     "LARP_PANEL_SCALE",
+    "LARP_HDR_PAPER_WHITE",
+    "LARP_TILED_HDR_RCAS",
+    "LARP_FRAME_GENERATION_UI",
+    // Only dynamic sampler descriptors use this offset. Anisotropy also
+    // changes static pixel samplers and must stay in the identity.
+    "LARP_MIP_BIAS",
     "LARP_OVERLAY_THEME",
     "LARP_DLSS_PRESET",
     "LARP_XESS_FG",
@@ -119,6 +147,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // still participates in the identity by default.
     "LARP_MOUSE_RAW_THREAD",
     "LARP_INPUT_SCRIPT",
+    "LARP_CONTROLS",
     "LARP_PROMPTS",
     "LARP_MNK_BINDINGS",
     "LARP_DS_TRIGGERS",
@@ -248,13 +277,20 @@ pub(crate) fn load() {
         tracing::info!("pipeline warm manifest: off (LARP_WARM_MANIFEST)");
         return;
     }
+    // Select the adapter before choosing both the blob folder and the
+    // replacement identity used by the pipeline workers.
+    if super::blobs::dir().is_none() || crate::host::host().is_none() {
+        return;
+    }
     let Some(dir) = super::blobs::entries_dir() else {
-        tracing::debug!("pipeline warm manifest: off, the pipelines' blobs are not kept on disk");
+        tracing::debug!("pipeline warm manifest: off, no reusable pipeline blob folder");
         return;
     };
     let began = std::time::Instant::now();
     let Some(identity) = identity_now(dir) else { return };
-    let path = dir.join(FILE);
+    let water = larp_shader::emit::water_resolve_enabled();
+    let anisotropy = crate::sampler::anisotropy();
+    let path = manifest_path(dir, water, anisotropy);
     let (entries, found) = match std::fs::read(&path) {
         Ok(bytes) => match decode(&bytes, &identity) {
             Some(entries) => (entries, "this build's"),
@@ -275,12 +311,14 @@ pub(crate) fn load() {
     if count > 0 {
         tracing::info!(
             entries = count,
+            water,
+            anisotropy,
             ?mode,
             ms,
             "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed"
         );
     } else {
-        tracing::debug!(file = found, ?mode, ms, "pipeline warm manifest: no entries");
+        tracing::info!(file = found, water, anisotropy, ?mode, ms, "pipeline warm manifest: no entries");
     }
 }
 
@@ -291,10 +329,14 @@ pub(crate) fn mode() -> Mode {
 
 /// The blob's name the manifest has for the title pipeline with `key`.
 pub(crate) fn expected(key: &str) -> Option<String> {
+    expected_blob(key).map(|name| to_hex(&name))
+}
+
+/// The warm-up workers can query the disk index with these bytes directly.
+pub(super) fn expected_blob(key: &str) -> Option<[u8; 16]> {
     let loaded = MANIFEST.get()?;
     let key = hex16(key)?;
-    let name = *state(loaded).entries.get(&key)?;
-    Some(to_hex(&name))
+    state(loaded).entries.get(&key).copied()
 }
 
 /// The title pipeline with `key` was made, loaded or passed over under the
@@ -350,6 +392,12 @@ pub(crate) fn verified(key: &str, expected: &str, actual: Option<&str>) -> bool 
         );
     }
     false
+}
+
+/// An existing blob can acquire a new title mapping without another blob
+/// write. Let the periodic writer checkpoint that case as well.
+pub(super) fn waiting() -> bool {
+    MANIFEST.get().is_some_and(|loaded| state(loaded).dirty)
 }
 
 /// Writes the manifest if it changed (`blobs::save_created`): the number of
@@ -420,7 +468,7 @@ fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_file_name(format!("warm-manifest-v1.{}.tmp", std::process::id()));
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     let written = File::create(&tmp)
         .and_then(|mut file| {
             file.write_all(bytes)?;
@@ -451,7 +499,7 @@ fn hex16(text: &str) -> Option<[u8; 16]> {
     Some(bytes)
 }
 
-fn to_hex(bytes: &[u8; 16]) -> String {
+pub(super) fn to_hex(bytes: &[u8; 16]) -> String {
     use std::fmt::Write;
     bytes.iter().fold(String::with_capacity(32), |mut text, b| {
         let _ = write!(text, "{b:02x}");
@@ -523,9 +571,6 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
             return None;
         }
     };
-    // Key the same active shadow variant as the pipeline workers. Without a
-    // selected adapter there is no reliable replacement identity to reuse.
-    crate::host::host()?;
     let parts = Parts {
         dir: dir.as_os_str().as_encoded_bytes().to_vec(),
         exe,
@@ -715,6 +760,7 @@ mod tests {
             "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "LARP_HIDE_PIPELINE_BANNER",
+            "LARP_LOG_HITCH_DETAIL",
             "LARP_GAME_LANGUAGE", "LARP_WEATHER_FIX", "LARP_VSYNC", "LARP_NO_TEARING", "larp_log", "PATH", "LARPX",
             "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
         ];
@@ -734,11 +780,19 @@ mod tests {
         };
         for key in [
             "LARP_NO_TEARING", "LARP_PERF_OVERLAY", "LARP_PANEL_SCALE", "LARP_OVERLAY_THEME", "LARP_DLSS_PRESET",
-            "LARP_XESS_FG", "Larp_Input_Script", "LARP_PROMPTS", "LARP_MNK_BINDINGS", "LARP_DS_TRIGGERS",
+            "LARP_HDR_PAPER_WHITE",
+            "LARP_TILED_HDR_RCAS", "LARP_DSTORAGE_PRIORITY", "LARP_FRAME_GENERATION_UI", "LARP_MIP_BIAS",
+            "LARP_XESS_FG", "Larp_Input_Script", "LARP_CONTROLS", "LARP_PROMPTS", "LARP_MNK_BINDINGS", "LARP_DS_TRIGGERS",
             "LARP_DS_TRIGGER_STRENGTH", "LARP_DS_TRIGGER_RUMBLE", "LARP_DS_HAPTICS", "LARP_DS_LIGHTBAR",
             "LARP_DS_TOUCHPAD", "LARP_DS_SDL", "LARP_OWNED", "LARP_DSTORAGE_CACHE_GB", "LARP_SUBRENDER_WORKERS",
-            "LARP_ASYNC_COMPUTE", "LARP_HOST_RAM_FLOOR_MB",
+            "LARP_ASYNC_COMPUTE", "LARP_HOST_RAM_FLOOR_MB", "LARP_SMT_OFF_TUNING",
+            "LARP_STREAM_PRESSURE_MARGIN_PCT",
+            "LARP_PIPELINE_WORKERS", "LARP_IN_WORLD_PIPELINE_WORKERS", "LARP_PRELOAD_THREADS", "LARP_PRELOAD_CPU",
             "LARP_DATA_DIR", "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD",
+            "LARP_ALIAS_SHARE", "LARP_ALIAS_ISOLATE_R11", "LARP_SHADOW_SLABS", "LARP_DEFER_LISTS",
+            "LARP_UPLOADED_SLAB_REUSE",
+            "LARP_COMMITTED_RT_PLACED_TEST",
+            "LARP_GUARD_RT_DISPATCH",
             "LARP_THIN_THREADS", "LARP_THIN_EARLY_PRIORITY", "LARP_THIN_LARGEST_FIRST", "LARP_THIN_TRACE_MS",
             "LARP_DRIVER_CACHE_TRIM", "LARP_KEEP_MIN_FREE_MB", "LARP_INFLATE_CACHE_MB", "LARP_INFLATE_STATS", "LARP_ARENA_KEEP",
             "LARP_RR_FRESH_FRAMES", "LARP_PSO_BIND_TRACE_US", "LARP_PSO_PREBIND",
@@ -747,8 +801,10 @@ mod tests {
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
         }
         for key in [
-            "LARP_INPUT_SCRIPT_2", "LARP_DS_UNKNOWN", "LARP_MIP_BIAS", "LARP_SHADER_REPLACE", "LARP_DLSS_INT8",
+            "LARP_INPUT_SCRIPT_2", "LARP_DS_UNKNOWN", "LARP_MIP_BIAS_2", "LARP_SHADER_REPLACE", "LARP_DLSS_INT8",
             "LARP_MFG_UNLOCKER", "LARP_RT", "LARP_AMD_GLASS_PREPASS", "VKD3D_CONFIG",
+            "LARP_CLASSIFIER_UINT", "LARP_SHADOW_LANE_PAIRS",
+            "LARP_FOG_TILE_BOUNDS", "LARP_WATER_RESOLVE", "LARP_ANISOTROPY",
         ] {
             assert!(with(key).is_none(), "{key} must stay in the identity");
         }
@@ -799,11 +855,43 @@ mod tests {
         let nonce = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos();
         let dir = std::env::temp_dir().join(format!("larp-manifest-test-{}-{nonce}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(FILE);
+        let path = manifest_path(&dir, false, 0);
+        assert_eq!(path, dir.join(FILE));
         write_whole(&path, &bytes).unwrap();
         write_whole(&path, &twice).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), twice);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file left");
+        let alternate = manifest_path(&dir, true, 0);
+        assert_eq!(alternate, dir.join(WATER_FILE));
+        let other = [8; IDENTITY];
+        let water = encode(&other, vec![(name(3), name(6))]);
+        write_whole(&alternate, &water).unwrap();
+        let read = |water| std::fs::read(manifest_path(&dir, water, 0)).unwrap();
+        assert_eq!(decode(&read(true), &other).unwrap().get(&name(3)), Some(&name(6)));
+        assert_eq!(decode(&read(true), &identity), None);
+        assert_eq!(decode(&read(false), &identity).unwrap().get(&name(3)), Some(&name(9)));
+        write_whole(&path, &bytes).unwrap();
+        assert_eq!(read(true), water);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        for enabled in [false, true] {
+            assert_eq!(manifest_path(&dir, enabled, 3), manifest_path(&dir, enabled, 0));
+            for af in [2, 4, 8, 16] {
+                let id = [af as u8; IDENTITY];
+                let data = encode(&id, vec![(name(1), name(if enabled { 2 } else { 3 }))]);
+                write_whole(&manifest_path(&dir, enabled, af), &data).unwrap();
+            }
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 10);
+        for enabled in [true, false] {
+            for af in [16, 8, 4, 2] {
+                let data = std::fs::read(manifest_path(&dir, enabled, af)).unwrap();
+                let index = decode(&data, &[af as u8; IDENTITY]).unwrap();
+                assert_eq!(index.get(&name(1)), Some(&name(if enabled { 2 } else { 3 })));
+                assert!(decode(&data, &[0; IDENTITY]).is_none());
+            }
+        }
+        assert_eq!(read(false), bytes);
+        assert_eq!(read(true), water);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

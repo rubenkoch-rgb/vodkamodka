@@ -353,8 +353,19 @@ fn append<'a>(path: &Path, whole: u64, tag: &[u8; 8], bodies: impl Iterator<Item
 /// Keep the text lists streaming too. Repeated lines after a failed
 /// append are harmless because the reader collects them into a set.
 fn append_keys(path: &Path, keys: &[String]) -> io::Result<()> {
-    let file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    let mut file = std::fs::OpenOptions::new().create(true).read(true).append(true).open(path)?;
+    // A kill can cut the last line short: end it, so that the first key
+    // written now is a line of its own and not the rest of that one.
+    let torn = file.seek(SeekFrom::End(0))? > 0 && {
+        file.seek(SeekFrom::End(-1))?;
+        let mut last = [0];
+        file.read_exact(&mut last)?;
+        last != [b'\n']
+    };
     let mut out = BufWriter::new(file);
+    if torn {
+        out.write_all(b"\n")?;
+    }
     for key in keys {
         writeln!(out, "{key}")?;
     }
@@ -363,7 +374,34 @@ fn append_keys(path: &Path, keys: &[String]) -> io::Result<()> {
 
 fn read_keys(path: &Path) -> HashSet<String> {
     let Ok(file) = std::fs::File::open(path) else { return HashSet::new() };
-    BufReader::new(file).lines().map_while(Result::ok).filter(|line| !line.is_empty()).collect()
+    // Both files contain the 32 lowercase hex digits of key_of or quad_key.
+    // A corrupt line must neither end the scan at an invalid UTF-8 byte nor
+    // grow the line buffer indefinitely. Accept LF, CRLF and a whole final
+    // key without a terminator. Stop on a real read error.
+    let mut reader = BufReader::new(file);
+    let mut keys = HashSet::new();
+    let mut buf = Vec::with_capacity(35);
+    loop {
+        buf.clear();
+        match (&mut reader).take(35).read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(35) => {
+                if !buf.ends_with(b"\n") && reader.skip_until(b'\n').is_err() {
+                    break;
+                }
+                continue;
+            }
+            Ok(_) => {}
+        }
+        let line = buf.strip_suffix(b"\r\n").or_else(|| buf.strip_suffix(b"\n")).unwrap_or(&buf);
+        if line.len() == 32 && line.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            let key = std::str::from_utf8(line).expect("ASCII hex");
+            if !keys.contains(key) {
+                keys.insert(key.to_owned());
+            }
+        }
+    }
+    keys
 }
 
 /// Appends what was put aside and the files lack: the containers first,
@@ -784,11 +822,48 @@ impl Listed {
         Some(state)
     }
 
-    /// The key the title pipeline has across runs (`make::key_of`).
+    /// Uncached reference for the list reader and save index tests.
+    #[cfg(test)]
     pub(crate) fn key(&self) -> String {
         // Decode by value so key-only scans leave no Arc allocations behind.
         let graphics = self.state.as_ref().and_then(|stream| Stream::decode(&stream.bytes));
         record_key(&self.shaders, graphics.as_ref())
+    }
+}
+
+/// During a key-only scan, share a decoded state and its formatted description
+/// across records with identical stream bytes. The list owns all the interned
+/// streams throughout the scan, so their addresses are stable and distinct.
+/// Keep only a small working set, separate from the live PSOs' weak cache.
+const SCAN_STATES: usize = 256;
+
+pub(crate) fn visit_keys(list: &[Listed], visit: impl FnMut(&Listed, &str, Option<&GraphicsState>)) {
+    scan_keys(list, Stream::decode, visit);
+}
+
+fn scan_keys(
+    list: &[Listed],
+    mut decode: impl FnMut(&[u8]) -> Option<GraphicsState>,
+    mut visit: impl FnMut(&Listed, &str, Option<&GraphicsState>),
+) {
+    let mut states = HashMap::new();
+    for item in list {
+        let single;
+        let graphics = match &item.state {
+            None => None,
+            Some(stream) if Rc::strong_count(stream) == 1 => {
+                single = decode(&stream.bytes);
+                single.as_ref()
+            }
+            Some(stream) => {
+                let id = Rc::as_ptr(stream);
+                if states.len() == SCAN_STATES && !states.contains_key(&id) {
+                    states.clear();
+                }
+                states.entry(id).or_insert_with(|| decode(&stream.bytes)).as_ref()
+            }
+        };
+        visit(item, &record_key(&item.shaders, graphics), graphics);
     }
 }
 
@@ -969,6 +1044,46 @@ mod stream_tests {
     }
 
     #[test]
+    fn key_scan_decodes_repeated_states_once_and_keeps_each_shader_key() {
+        let mut file = TAG.to_vec();
+        for shader in 0u64..4096 {
+            let mask = (shader % 16) as u32;
+            push(&mut file, shader, Some(&subobject(9, &mask.to_le_bytes())));
+        }
+        let (records, _) = parse(&file);
+        let mut decodes = 0;
+        let mut keys = Vec::new();
+        scan_keys(&records, |bytes| {
+            decodes += 1;
+            Stream::decode(bytes)
+        }, |_, key, _| keys.push(key.to_owned()));
+        assert_eq!(decodes, 16);
+        assert_eq!(keys, records.iter().map(Listed::key).collect::<Vec<_>>());
+        assert!(records.iter().all(|r| r.state.as_ref().unwrap().decoded.borrow().ptr_eq(&Weak::new())));
+    }
+
+    #[test]
+    fn key_scan_keeps_order_across_eviction_unique_states_and_absent_streams() {
+        let mut file = TAG.to_vec();
+        push(&mut file, 1, None);
+        push(&mut file, 1, Some(&[]));
+        for pass in 0..2 {
+            for mask in 0..=SCAN_STATES as u32 {
+                push(&mut file, pass, Some(&subobject(9, &mask.to_le_bytes())));
+            }
+        }
+        let (records, _) = parse(&file);
+        let mut seen = 0;
+        visit_keys(&records, |r, key, state| {
+            assert!(std::ptr::eq(r, &records[seen]));
+            assert_eq!(key, r.key());
+            assert_eq!(state.map(GraphicsState::target_set), r.graphics().map(|g| g.target_set()));
+            seen += 1;
+        });
+        assert_eq!(seen, records.len());
+    }
+
+    #[test]
     fn empty_stream_and_absent_stream_stay_distinct() {
         let mut file = TAG.to_vec();
         push(&mut file, 1, None);
@@ -1055,14 +1170,61 @@ mod tests {
     }
 
     #[test]
+    fn malformed_pipeline_hints_cannot_hide_later_drawn_or_quad_keys() -> io::Result<()> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("larp-hints-{}-{nonce}", std::process::id()));
+        let a = "0123456789abcdef0123456789abcdef";
+        let b = "fedcba9876543210fedcba9876543210";
+        let mut bytes = format!("{a}\r\n{a}\nshort\n{}\n", a.to_uppercase()).into_bytes();
+        bytes.extend([0xff, b'\n']);
+        bytes.extend(std::iter::repeat_n(b'1', 64 * 1024));
+        bytes.extend_from_slice(format!("{a}\n{a}{b}\n{b}").as_bytes());
+        std::fs::write(&path, &bytes)?;
+        let keys = read_keys(&path);
+        assert_eq!(std::fs::read(&path)?, bytes);
+        std::fs::remove_file(path)?;
+        assert!(keys.contains(b), "a valid final line after invalid UTF-8 was lost");
+        assert_eq!(keys, HashSet::from([a.to_owned(), b.to_owned()]));
+        Ok(())
+    }
+
+    #[test]
     fn text_keys_append_once_per_line_and_read_as_a_set() -> io::Result<()> {
         let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("larp-keys-{}-{nonce}", std::process::id()));
-        append_keys(&path, &["one".to_owned(), "two".to_owned()])?;
-        append_keys(&path, &["one".to_owned()])?;
-        assert_eq!(std::fs::read(&path)?, b"one\ntwo\none\n");
-        assert_eq!(read_keys(&path), HashSet::from(["one".to_owned(), "two".to_owned()]));
+        let one = format!("{:032x}", 1);
+        let two = format!("{:032x}", 2);
+        append_keys(&path, &[one.clone(), two.clone()])?;
+        append_keys(&path, std::slice::from_ref(&one))?;
+        assert_eq!(std::fs::read_to_string(&path)?, format!("{one}\n{two}\n{one}\n"));
+        assert_eq!(read_keys(&path), HashSet::from([one, two]));
         std::fs::remove_file(path)
+    }
+
+    #[test]
+    fn a_key_appended_after_a_torn_last_line_is_read_back() -> io::Result<()> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("larp-keys-torn-{}-{nonce}", std::process::id()));
+        let whole = "0123456789abcdef0123456789abcdef".to_owned();
+        let next = "fedcba9876543210fedcba9876543210".to_owned();
+        append_keys(&path, &[whole.clone()])?;
+        // A kill or power loss cut the second key's line short: no newline ends the file.
+        std::fs::OpenOptions::new().append(true).open(&path)?.write_all(b"00112233445566")?;
+        // The next run reads the list, then appends what it lacks.
+        let before = read_keys(&path);
+        assert!(before.contains(&whole));
+        assert!(!before.contains(&next));
+        append_keys(&path, &[next.clone()])?;
+        let after = read_keys(&path);
+        let bytes = std::fs::read(&path)?;
+        std::fs::remove_file(&path)?;
+        assert!(after.contains(&whole), "the whole line before the torn one is lost");
+        assert!(
+            after.contains(&next),
+            "the key saved after a torn last line is not read back; the file is {:?}",
+            String::from_utf8_lossy(&bytes)
+        );
+        Ok(())
     }
 
     #[cfg(windows)]

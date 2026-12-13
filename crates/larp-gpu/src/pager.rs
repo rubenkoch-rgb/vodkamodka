@@ -957,7 +957,16 @@ impl<const N: usize> FreeSignal<N> {
     }
 
     fn epoch(&self, idx: usize) -> u64 {
-        self.generations[idx].load(Ordering::Acquire)
+        self.load_epoch(idx, Ordering::Acquire)
+    }
+
+    // The largest run can only be satisfied by a release covering every
+    // size. Share its generation across the class. A smaller request adds
+    // the partial releases it alone tracks. Each eligible release advances
+    // exactly one term, including for the single-counter budget signal.
+    fn load_epoch(&self, idx: usize, order: Ordering) -> u64 {
+        let all = self.generations[N - 1].load(order);
+        if idx == N - 1 { all } else { all.wrapping_add(self.generations[idx].load(order)) }
     }
 
     fn notify_up_to(&self, count: usize) {
@@ -965,8 +974,11 @@ impl<const N: usize> FreeSignal<N> {
         if limit == 0 {
             return;
         }
+        // A full release publishes once, but still checks every eligible
+        // waiter. Pair the SeqCst update with the recheck after registration.
+        let first = if limit == N { limit - 1 } else { 0 };
         let mut last = 0u64;
-        for g in &self.generations[..limit] {
+        for g in &self.generations[first..limit] {
             last = g.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
         }
         if self.waiters[..limit].iter().any(|w| w.load(Ordering::SeqCst) != 0) {
@@ -985,12 +997,12 @@ impl<const N: usize> FreeSignal<N> {
     ) {
         let guard = self.wait.0.lock().unwrap_or_else(|e| e.into_inner());
         let waiter = WaiterGuard::enter(&self.waiters[idx]);
-        if self.generations[idx].load(Ordering::SeqCst) == epoch {
+        if self.load_epoch(idx, Ordering::SeqCst) == epoch {
             on_enter_wait();
             let (guard, _) = self
                 .wait
                 .1
-                .wait_timeout_while(guard, backoff, |_| self.generations[idx].load(Ordering::Acquire) == epoch)
+                .wait_timeout_while(guard, backoff, |_| self.epoch(idx) == epoch)
                 .unwrap_or_else(|e| e.into_inner());
             drop(waiter);
             drop(guard);
@@ -1517,6 +1529,10 @@ fn elastic_arm(arena: u64) {
     ELASTIC_MOST.store(own.max(arena), Relaxed);
 }
 
+fn rounded_elastic_use(used: u64) -> u64 {
+    used.div_ceil(ELASTIC_STEP).saturating_mul(ELASTIC_STEP)
+}
+
 /// The elastic budget's next value: `budget` now, `base` and `most` its
 /// bounds, the pool's use `used`, refusals for the budget this frame,
 /// `calm` frames without any, and the card's use against its target, of it
@@ -1538,7 +1554,7 @@ fn elastic_next(
     }
     if budget > base && refused == 0 && (calm >= ELASTIC_CALM || card > target) {
         // Never under the pool's use, rounded up to a step.
-        let floor = base.max(used.div_ceil(ELASTIC_STEP) * ELASTIC_STEP);
+        let floor = base.max(rounded_elastic_use(used));
         return budget.saturating_sub(ELASTIC_STEP).max(floor).min(budget);
     }
     budget
@@ -1565,11 +1581,19 @@ pub(crate) fn elastic_tick(card: u64, room: u64, target: u64) -> Option<u64> {
     if next == budget {
         return None;
     }
-    let l = Locked::take();
+    apply_elastic_step(&Locked::take(), budget, next)
+}
+
+// The frame's sample is only a hint. A streamer can claim pages before
+// we take the title lock. Preserve the same rounded floor as elastic_next
+// and leave a newer budget alone in either direction.
+fn apply_elastic_step(l: &Locked, budget: u64, next: u64) -> Option<u64> {
+    if l.budget() != budget || (next < budget && rounded_elastic_use(l.used()) > next) {
+        return None;
+    }
     // SAFETY: the title's pool budget, eight bytes in its image, written
     // under its lock as its pager reads it.
     unsafe { (l.0.budget as *mut u64).write_volatile(next) };
-    drop(l);
     Some(next)
 }
 
@@ -1638,7 +1662,7 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
 
-    fn with_map_pool(budget: u64, pages: u32, test: impl FnOnce(&Locked, &mut State)) {
+    fn with_map_pool(mut budget: u64, pages: u32, test: impl FnOnce(&Locked, &mut State)) {
         use windows_sys::Win32::System::Memory::{
             MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
@@ -1662,7 +1686,7 @@ mod tests {
             lock_fn: 0,
             unlock_fn: unlock as *const () as usize,
             used: (&raw mut used) as usize,
-            budget: (&raw const budget) as usize,
+            budget: (&raw mut budget) as usize,
             starved: (&raw mut starved) as usize,
             peak: (&raw mut peak) as usize,
             categories: 0,
@@ -1682,6 +1706,46 @@ mod tests {
             map[4 + 3 * i] = size;
         }
         map
+    }
+
+    #[test]
+    fn elastic_cut_checks_live_use_and_budget_under_lock() {
+        let step = ELASTIC_STEP;
+        with_map_pool(4 * step, 4, |t, _| {
+            let next = elastic_next(4 * step, step, 5 * step, 2 * step, 0, ELASTIC_CALM, 0, 0, 5 * step);
+            assert_eq!(next, 3 * step);
+            // A new allocation lands between the frame's sample and the lock.
+            t.set_used(next + PAGE as u64);
+            assert_eq!(apply_elastic_step(t, 4 * step, next), None);
+            assert_eq!(t.budget(), 4 * step);
+            t.set_used(next);
+            assert_eq!(apply_elastic_step(t, 4 * step, next), Some(next));
+            // An obsolete increase or cut must not overwrite this change.
+            assert_eq!(apply_elastic_step(t, 4 * step, 5 * step), None);
+            t.set_used(0);
+            assert_eq!(apply_elastic_step(t, 4 * step, 2 * step), None);
+            assert_eq!(t.budget(), next);
+            assert_eq!(apply_elastic_step(t, next, 4 * step), Some(4 * step));
+        });
+    }
+
+    #[test]
+    fn a_map_can_raise_the_rounded_floor_even_if_its_bytes_fit_the_cut() {
+        // A native budget can be page-aligned without being step-aligned.
+        let base = PAGE as u64;
+        let initial = base + ELASTIC_STEP;
+        with_map_pool(initial, 1, |t, st| {
+            let cut = |used| elastic_next(initial, base, initial, used, 0, ELASTIC_CALM, 0, 0, initial);
+            let next = cut(t.used());
+            assert_eq!(next, base);
+            let mut map = resource_map(1, &[SLOT as u64]);
+            // SAFETY: a live one-chunk map in the isolated pool.
+            assert!(unsafe { alloc_map_locked(t, st, map.as_mut_ptr().cast()) });
+            assert_eq!(t.used(), next);
+            assert_eq!(apply_elastic_step(t, initial, next), None);
+            assert_eq!(t.budget(), initial);
+            assert_eq!(apply_elastic_step(t, initial, cut(t.used())), Some(ELASTIC_STEP));
+        });
     }
 
     #[test]
@@ -2122,6 +2186,79 @@ mod tests {
         backoff_refusal_with(RefusalKind::Budget, Duration::from_millis(60));
         let waited = wait_start.elapsed();
         assert!(waited >= Duration::from_millis(35), "timeout path must park until backoff expires (waited {waited:?})");
+        assert_all_waiters_zero();
+    }
+
+    #[test]
+    fn partial_and_full_releases_advance_exactly_the_eligible_sizes() {
+        let signal = FreeSignal::<MAX_REUSABLE_SLOTS>::new();
+        let mut expected = [0u64; MAX_REUSABLE_SLOTS];
+        for n in (0..=MAX_REUSABLE_SLOTS + 1).chain((0..=MAX_REUSABLE_SLOTS).rev()) {
+            signal.notify_up_to(n);
+            for (idx, value) in expected.iter_mut().enumerate() {
+                *value += u64::from(idx < n);
+                assert_eq!(signal.epoch(idx), *value);
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_partial_and_full_releases_keep_their_counts() {
+        let signal = FreeSignal::<MAX_REUSABLE_SLOTS>::new();
+        let sizes = [1, 7, MAX_REUSABLE_SLOTS - 1, MAX_REUSABLE_SLOTS, MAX_REUSABLE_SLOTS];
+        std::thread::scope(|scope| {
+            for size in sizes {
+                let s = &signal;
+                scope.spawn(move || {
+                    for _ in 0..4096 {
+                        s.notify_up_to(size);
+                    }
+                });
+            }
+        });
+        for idx in 0..MAX_REUSABLE_SLOTS {
+            let count = sizes.iter().filter(|&&size| size > idx).count();
+            assert_eq!(signal.epoch(idx), 4096 * count as u64);
+        }
+    }
+
+    #[test]
+    fn registration_rechecks_both_generations_before_parking() {
+        let signal = FreeSignal::<3>::new();
+        let would_park = |idx, epoch| {
+            let mut entered = false;
+            signal.wait_timeout_with_hook(idx, epoch, Duration::ZERO, || entered = true);
+            entered
+        };
+        // A release between the retry loop's sample and registration
+        // cannot notify this thread. The locked recheck must catch it.
+        let before = signal.epoch(1);
+        signal.notify_up_to(1);
+        assert!(would_park(1, before));
+        signal.notify_up_to(2);
+        assert!(!would_park(1, before));
+        let after_partial = signal.epoch(1);
+        assert!(would_park(1, after_partial));
+        signal.notify_up_to(3);
+        assert!(!would_park(1, after_partial));
+        assert!(would_park(1, signal.epoch(1)));
+    }
+
+    #[test]
+    fn budget_release_wakes_small_and_large_slot_waiters() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let largest = MAX_REUSABLE_SLOTS as u32;
+        let kinds = [
+            RefusalKind::CpuSlots(1),
+            RefusalKind::CpuSlots(largest),
+            RefusalKind::GpuSlots(7),
+            RefusalKind::GpuSlots(largest),
+        ];
+        let waiters = kinds.map(|kind| spawn_parked_waiter(kind, Duration::from_secs(5)));
+        notify_freed(true, FreedSlots::default());
+        for waiter in waiters {
+            assert!(waiter.join() < Duration::from_secs(2));
+        }
         assert_all_waiters_zero();
     }
 

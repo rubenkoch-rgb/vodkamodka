@@ -564,17 +564,29 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
     out
 }
 
-/// Ranges in order, those that overlap or touch as one.
-pub(crate) fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+/// Ranges in order, those that overlap or touch as one. Keep the allocation
+/// already owned by the refresh, readback or draw.
+pub(crate) fn joined<T: Copy + Ord>(mut ranges: Vec<(T, T)>) -> Vec<(T, T)> {
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (from, to) in ranges {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    // dedup_by passes the later element first. Extend the kept interval
+    // before comparing the next one so chains of overlaps also merge.
+    ranges.dedup_by(|next, kept| {
+        if next.0 > kept.1 {
+            return false;
         }
-    }
-    out
+        kept.1 = kept.1.max(next.1);
+        true
+    });
+    ranges
+}
+
+fn cut_ranges(mut ranges: Vec<(usize, usize)>, start: usize, end: usize) -> Vec<(usize, usize)> {
+    ranges.retain_mut(|(a, b)| {
+        *a = (*a).max(start);
+        *b = (*b).min(end);
+        *a < *b
+    });
+    joined(ranges)
 }
 
 /// A declared range of a copy in the card's memory, as the compare on the
@@ -834,7 +846,27 @@ pub(crate) fn outside(from: usize, to: usize, skip: Vec<(usize, usize)>) -> Vec<
     outside_ranges(&[(from, to)], skip)
 }
 
-// Tequila v0.2.0 (#641). `cut` returns disjoint requests in address order,
+/// The pending writes intersecting one refresh, replaced by its uncovered
+/// gaps. Each sorted write can open at most one gap before the final tail.
+fn refresh_gaps(from: usize, to: usize, busy: &mut Vec<(usize, usize)>) {
+    busy.sort_unstable();
+    let mut at = from;
+    let mut written = 0;
+    for read in 0..busy.len() {
+        let (start, end) = busy[read];
+        if at < start {
+            busy[written] = (at, start);
+            written += 1;
+        }
+        at = at.max(end);
+    }
+    busy.truncate(written);
+    if at < to {
+        busy.push((at, to));
+    }
+}
+
+// Tequila v0.2.0 (#641). `cut_ranges` returns disjoint requests in address order,
 // so a pending write need only be sorted once and retired at its right edge.
 fn outside_ranges(ranges: &[(usize, usize)], mut skip: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     skip.sort_unstable();
@@ -1522,6 +1554,12 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
 /// About this many bytes to a piece of work for [`wide`].
 const WIDE_JOB: usize = 1 << 20;
 
+/// When the whole submission fits in a single job, wide_for_each would
+/// already run it on this thread. Skip constructing the work lists.
+fn one_job(mut sizes: impl Iterator<Item = usize>) -> bool {
+    sizes.try_fold(WIDE_JOB, usize::checked_sub).is_some()
+}
+
 /// The snapshots noted while a submission is prepared
 /// (from, to, bytes), taken by [`take_snapshots`].
 static SNAPS: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
@@ -1539,13 +1577,21 @@ pub(crate) fn take_snapshots() {
     let _timed = Timed(std::time::Instant::now(), 9);
     #[cfg(feature = "diagnostics")]
     SNAP_STATS[8].fetch_add(1, Ordering::Relaxed);
-    wide_for_each(copy_groups(snaps), |group| {
+    let copy = |group: Vec<(usize, usize, usize)>| {
         for (src, dst, len) in group {
+            if len == 0 {
+                continue;
+            }
             // SAFETY: the caller's ranges: a host copy's mapping and
             // its snapshot, which do not overlap.
             unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
         }
-    });
+    };
+    if one_job(snaps.iter().map(|s| s.2)) {
+        copy(snaps);
+    } else {
+        wide_for_each(copy_groups(snaps), copy);
+    }
 }
 
 /// Diagnostics, since the last frame-rate line: refreshes around declared
@@ -1669,6 +1715,32 @@ pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, 
 /// (offset, bytes) in order. On several threads ([`wide`]), in pieces of
 /// work of about [`WIDE_JOB`] bytes that hold whole pieces.
 fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usize, usize)>> {
+    let compare = |data: usize, before: usize, start: usize, from: usize, to: usize| {
+        let mut pieces = Vec::new();
+        let mut at = from;
+        while at < to {
+            let n = (PIECE - (start + at) % PIECE).min(to - at);
+            // SAFETY: inside the copy's mapping and its snapshot
+            // (which holds the copy's bytes at the copy's offsets).
+            // Neither changes while a submission's results are compared.
+            let (now, old) = unsafe {
+                (
+                    std::slice::from_raw_parts((data + at) as *const u8, n),
+                    std::slice::from_raw_parts((before + at) as *const u8, n),
+                )
+            };
+            if now != old {
+                pieces.push((at, n));
+            }
+            at += n;
+        }
+        pieces
+    };
+    if one_job(scans.iter().map(|s| s.4.saturating_sub(s.3))) {
+        return scans.into_iter()
+            .map(|(data, before, start, from, to)| compare(data, before, start, from, to))
+            .collect();
+    }
     // What a job finds: (which scan, its place among that scan's jobs, the
     // pieces).
     type Found = Vec<(usize, usize, Vec<(usize, usize)>)>;
@@ -1708,26 +1780,7 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
     wide_for_each(groups, move |group| {
         let mut mine: Found = Vec::with_capacity(group.len());
         for (data, before, start, from, to, which, place) in group {
-            let mut pieces = Vec::new();
-            let mut at = from;
-            while at < to {
-                let n = (PIECE - (start + at) % PIECE).min(to - at);
-                // SAFETY: inside the copy's mapping and its snapshot
-                // (which holds the copy's bytes at the copy's offsets);
-                // nothing writes either while a submission's results
-                // are compared.
-                let (now, old) = unsafe {
-                    (
-                        std::slice::from_raw_parts((data + at) as *const u8, n),
-                        std::slice::from_raw_parts((before + at) as *const u8, n),
-                    )
-                };
-                if now != old {
-                    pieces.push((at, n));
-                }
-                at += n;
-            }
-            mine.push((which, place, pieces));
+            mine.push((which, place, compare(data, before, start, from, to)));
         }
         found_work.lock().unwrap_or_else(|e| e.into_inner()).extend(mine);
     });
@@ -1735,7 +1788,11 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
     found.sort_unstable_by_key(|f| (f.0, f.1));
     let mut out = vec![Vec::new(); count];
     for (which, _, pieces) in found {
-        out[which].extend(pieces);
+        if out[which].is_empty() {
+            out[which] = pieces;
+        } else {
+            out[which].extend(pieces);
+        }
     }
     out
 }
@@ -2611,9 +2668,9 @@ impl Shadow {
 
     /// The copy of the buffer object `object` (`crate::bufobj`): as
     /// [`Shadow::owned_copy`]'s, a buffer in the card's memory of the
-    /// object's size on 64 KiB, made zeroed, that no CPU maps; counted
-    /// apart from the copies of memory the GPU owns.
-    fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
+    /// object's size on 64 KiB. A recycled placement returns its required
+    /// first upload extent. It may never be published without that upload.
+    fn uploaded_copy(object: Arc<crate::bufobj::Object>, allow_reuse: bool) -> Option<(Shadow, Option<u64>)> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
         // `LARP_OBJECT_DIRECT=1` (opt-in, default off): in card memory the CPU
@@ -2624,12 +2681,14 @@ impl Shadow {
         } else {
             None
         };
-        let (buffer, object_direct, slab) = match direct {
-            Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),
-            None => match crate::ownedslab::shadow_buffer(size, false) {
-                Some((buffer, placed)) => (buffer, None, Some(placed)),
-                None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None),
-            },
+        let (buffer, object_direct, slab, recycled) = if let Some((buffer, map)) = direct {
+            (buffer, Some(Box::new(objdirect::Direct::new(map))), None, None)
+        } else if allow_reuse && let Some(buffer) = crate::ownedslab::recycled_object(size) {
+            (buffer, None, None, Some(size))
+        } else if let Some((buffer, placed)) = crate::ownedslab::shadow_buffer(size, false) {
+            (buffer, None, Some(placed), None)
+        } else {
+            (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None, None)
         };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
@@ -2642,7 +2701,7 @@ impl Shadow {
         shadow.slab = slab;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
-        Some(shadow)
+        Some((shadow, recycled))
     }
 
     /// `[address, address + len)` cut to the buffer, as offsets in the copy.
@@ -3237,48 +3296,44 @@ impl Shadow {
             .copied()
             .filter(|&(a, e)| a < to && e > from)
             .collect();
+        let has_writes = !busy.is_empty();
+        let whole = [(from, to)];
+        let gaps = if has_writes {
+            refresh_gaps(from, to, &mut busy);
+            busy.as_slice()
+        } else {
+            &whole
+        };
         // Diagnostics: the bytes left alone under shader writes
         // (`crate::askwhy`).
         #[cfg(feature = "diagnostics")]
-        if !busy.is_empty() && crate::askwhy::on() {
-            let left: usize = outside(from, to, busy.clone()).iter().map(|r| r.1 - r.0).sum();
+        if has_writes && crate::askwhy::on() {
+            let left: usize = gaps.iter().map(|r| r.1 - r.0).sum();
             crate::askwhy::busy(to - from - left);
         }
         // Diagnostics: the write-combined heap's bytes asked about, by
         // class (`crate::wcheap`).
         #[cfg(feature = "diagnostics")]
         if crate::regions::meets_wc_heap(from, to - from) {
-            crate::wcheap::refresh(&self.held, &outside(from, to, busy.clone()));
+            crate::wcheap::refresh(&self.held, gaps);
         }
         // Final ranges there (`crate::finals`): taken once per generation,
         // never asked about; the rest as below.
         if crate::finals::touches(from, to) {
-            if let Some(bytes) = self.update_final(&outside(from, to, busy.clone())) {
+            if let Some(bytes) = self.update_final(gaps) {
                 return bytes;
             }
         }
-        if !busy.is_empty() {
+        if has_writes {
             // Around ranges shaders are writing: the gaps, each as below
             // (in the world most submissions have such ranges; copying the
             // gaps whole cost ~1 s per frame).
-            busy.sort_unstable();
-            let mut gaps = Vec::new();
-            let mut at = from;
-            for (a, e) in busy {
-                if a > at {
-                    gaps.push((at, a));
-                }
-                at = at.max(e);
-            }
-            if at < to {
-                gaps.push((at, to));
-            }
             #[cfg(feature = "diagnostics")]
             {
                 GAPS[0].fetch_add(1, Ordering::Relaxed);
                 GAPS[1].fetch_add(gaps.len() as u64, Ordering::Relaxed);
             }
-            return gaps.into_iter().map(|(a, e)| self.update_free(a, e)).sum();
+            return gaps.iter().map(|&(a, e)| self.update_free(a, e)).sum();
         }
         self.update_free(from, to)
     }
@@ -3687,11 +3742,11 @@ impl Shadow {
     /// ranges the copy holds lie (`crate::finals`).
     /// Returns the ranges after joining, the bytes copied and the bytes
     /// left alone under shader writes.
-    pub(crate) fn take_exact(&self, ranges: &[(usize, usize)]) -> (usize, usize, usize) {
+    pub(crate) fn take_exact(&self, ranges: Vec<(usize, usize)>) -> (usize, usize, usize) {
         if self.owned {
             return (0, 0, 0);
         }
-        let ranges = self.cut(ranges);
+        let ranges = cut_ranges(ranges, self.start as usize, (self.start + self.len) as usize);
         let (Some(&(from, _)), Some(&(_, to))) = (ranges.first(), ranges.last()) else {
             return (0, 0, 0);
         };
@@ -3707,27 +3762,22 @@ impl Shadow {
                 crate::regions::why(a, b, crate::regions::Why::Final);
                 self.copy(a, b)
             };
-            let plain = match crate::finals::refresh(&self.held, lo, hi, crate::finals::Path::BySize, once) {
+            let refreshed = crate::finals::refresh(&self.held, lo, hi, crate::finals::Path::BySize, once);
+            let whole = [(lo, hi)];
+            let plain = match &refreshed {
                 Some((plain, bytes)) => {
-                    copied += bytes;
-                    plain
+                    copied += *bytes;
+                    plain.as_slice()
                 }
-                None => vec![(lo, hi)],
+                None => &whole,
             };
-            for (a, b) in plain {
+            for &(a, b) in plain {
                 crate::regions::why(a, b, crate::regions::Why::BySize);
                 copied += self.copy(a, b);
             }
         }
         let free_bytes: usize = free.iter().map(|r| r.1 - r.0).sum();
         (count, copied, asked - free_bytes)
-    }
-
-    /// `ranges` of title memory cut to the buffer, in order, those that
-    /// overlap or touch as one.
-    fn cut(&self, ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
-        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-        joined(ranges.iter().map(|&(a, b)| (a.max(start), b.min(end))).filter(|r| r.0 < r.1).collect())
     }
 
     /// The ranges shaders of a submission not yet copied back may be
@@ -4461,6 +4511,19 @@ static OWNED_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 /// and bytes each, then those that found no upload buffer.
 pub(crate) static OWNED_UPLOADS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
+/// Keep the cut length with the mapping. A recycled object's first copy
+/// covers its whole placement, even if the object ends mid-page.
+struct SendPiece {
+    piece: crate::staging::Piece,
+    len: u64,
+}
+
+impl Sends {
+    fn cut(&mut self, len: u64, made: &mut Option<crate::staging::Made>) -> Result<SendPiece, crate::staging::Want> {
+        Ok(SendPiece { piece: self.staging.cut_from(len, made)?, len })
+    }
+}
+
 /// [`OWNED_SENDS`] taken for a copy's first upload ([`Upload::First`]) by
 /// [`lookup`], with the piece of upload memory cut for it: under the table's
 /// write lock, before the copy is stored in the table and before that lock
@@ -4495,9 +4558,9 @@ pub(crate) static OWNED_UPLOADS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 
 fn first_sends(
     len: u64,
     made: &mut Option<crate::staging::Made>,
-) -> Result<(std::sync::MutexGuard<'static, Sends>, crate::staging::Piece), crate::staging::Want> {
+) -> Result<(std::sync::MutexGuard<'static, Sends>, SendPiece), crate::staging::Want> {
     let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-    let piece = sends.staging.cut_from(len, made)?;
+    let piece = sends.cut(len, made)?;
     OWNED_WAITING.store(true, Ordering::Release);
     Ok((sends, piece))
 }
@@ -4518,7 +4581,7 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-        match sends.staging.cut_from(shadow.len, &mut made) {
+        match sends.cut(shadow.len, &mut made) {
             Ok(piece) => {
                 owned_upload_held(sends, piece, shadow, why);
                 // (Made for another length: dropped unlocked.)
@@ -4554,19 +4617,44 @@ fn no_upload(shadow: &Shadow) {
     }
 }
 
+/// Never read title memory beyond the object. Preserve the zero tail of
+/// a fresh allocation on the first upload to a reused range.
+fn upload_payload(staged: &mut [u8], len: usize) -> &mut [u8] {
+    let (payload, tail) = staged.split_at_mut(len);
+    if !tail.is_empty() {
+        tail.fill(0);
+    }
+    payload
+}
+
+#[test]
+fn recycled_upload_clears_the_entire_tail_and_preserves_neighbouring_pieces() {
+    for len in [1_usize, 255, 256, 257, 65535, 65536, 65537, 1 << 20] {
+        let extent = len.next_multiple_of(1 << 16);
+        let mut bytes = vec![0xac; extent + 2];
+        let payload = upload_payload(&mut bytes[1..=extent], len);
+        assert_eq!(payload.len(), len);
+        payload.fill(0x55);
+        assert!(bytes[1..=len].iter().all(|&b| b == 0x55));
+        assert!(bytes[1 + len..1 + extent].iter().all(|&b| b == 0));
+        assert_eq!((bytes[0], bytes[1 + extent]), (0xac, 0xac));
+    }
+}
+
 /// [`owned_upload`] with [`OWNED_SENDS`] held already (`sends`) and the
 /// piece of upload memory cut in that same section (`piece`, of
 /// `shadow.len` bytes at least).
 fn owned_upload_held(
     mut sends: std::sync::MutexGuard<'static, Sends>,
-    piece: crate::staging::Piece,
+    SendPiece { piece, len: transfer }: SendPiece,
     shadow: &Arc<Shadow>,
     why: Upload,
 ) {
     let len = shadow.len;
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
-    // SAFETY: the upload memory's mapping, `len` bytes at least.
-    let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
+    // SAFETY: Sends::cut reserved exactly this extent in the mapped buffer.
+    let staged = unsafe { std::slice::from_raw_parts_mut(data, transfer as usize) };
+    let into = upload_payload(staged, len as usize);
     match &shadow.uploaded {
         Some(object) => {
             let why = match why {
@@ -4613,7 +4701,7 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len: transfer, arena });
     objdirect::queued(shadow);
     OWNED_WAITING.store(true, Ordering::Release);
 }
@@ -5211,6 +5299,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
     // carried to the next try. Declared before the table's guards: what is
     // left of it is dropped after they are let go.
     let mut upload: Option<crate::staging::Made> = None;
+    let mut allow_reuse = true;
     'ask: loop {
         // Most asks find the buffer's copy made and its class as it was:
         // under the read lock, which all recording threads share. Else what
@@ -5275,14 +5364,20 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         };
         let bytes = seen.end - key.0;
         // Made with no lock held.
-        let copy = match plan {
-            Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object)?),
-            Plan::Owned => Arc::new(Shadow::owned_copy(key.0, bytes, false)?),
-            Plan::Fed(from, to) => match fed_for(key.0, bytes, from, to) {
-                Some(fed) => fed,
-                None => Arc::new(mirrored(key.0, bytes, false)?),
-            },
-            Plan::Mirrored => Arc::new(mirrored(key.0, bytes, false)?),
+        let (copy, recycled) = match plan {
+            Plan::Uploaded(object) => {
+                let (shadow, extent) = Shadow::uploaded_copy(object, allow_reuse)?;
+                (Arc::new(shadow), extent)
+            }
+            Plan::Owned => (Arc::new(Shadow::owned_copy(key.0, bytes, false)?), None),
+            Plan::Fed(from, to) => {
+                let copy = match fed_for(key.0, bytes, from, to) {
+                    Some(fed) => fed,
+                    None => Arc::new(mirrored(key.0, bytes, false)?),
+                };
+                (copy, None)
+            }
+            Plan::Mirrored => (Arc::new(mirrored(key.0, bytes, false)?), None),
         };
         // Whether no upload memory could be made for its first upload: it
         // is stored without one.
@@ -5316,7 +5411,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // ([`first_sends`]).
             let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
             let sends = if first && !no_memory {
-                match first_sends(copy.len, &mut upload) {
+                match first_sends(recycled.unwrap_or(copy.len), &mut upload) {
                     Ok(sends) => Some(sends),
                     Err(want) => {
                         // Nothing stored: both locks let go while it is made.
@@ -5324,6 +5419,13 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                         drop(upload.take());
                         match want.make() {
                             Some(made) => upload = Some(made),
+                            None if recycled.is_some() => {
+                                // Never expose a previous object's bytes. Retry
+                                // once with the original zeroed allocation path.
+                                drop(copy);
+                                allow_reuse = false;
+                                continue 'ask;
+                            }
                             None => no_memory = true,
                         }
                         continue;
@@ -5332,6 +5434,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             } else {
                 None
             };
+            debug_assert!(recycled.is_none() || sends.is_some());
             if let Some(object) = &copy.uploaded {
                 object.first_use();
             }
@@ -6252,6 +6355,89 @@ mod card_dirty_tests {
 #[cfg(test)]
 mod taken_memory_tests {
     use super::*;
+
+    #[test]
+    fn snapshot_job_limit_includes_exact_fit_and_stops_before_overflow() {
+        assert!(one_job(std::iter::empty()));
+        assert!(one_job([0, WIDE_JOB - 1, 1, 0].into_iter()));
+        assert!(!one_job([WIDE_JOB, 1].into_iter()));
+        assert!(!one_job([1, usize::MAX].into_iter()));
+        let groups = copy_groups(vec![(0, 0, 0), (1, 2, WIDE_JOB - 1), (50, 80, 3)]);
+        assert_eq!(groups, [vec![(1, 2, WIDE_JOB - 1), (50, 80, 1)], vec![(51, 81, 2)]]);
+    }
+
+    #[test]
+    fn snapshot_comparison_keeps_partial_pieces_and_empty_scans_in_order() {
+        let original = vec![0u8; 2 * WIDE_JOB + PIECE];
+        let mut changed = original.clone();
+        let first = PIECE - 5;
+        // A non-aligned title address shortens the first piece. Differences
+        // on both sides of the worker boundary must appear exactly once.
+        for i in [3, first, WIDE_JOB - 6, WIDE_JOB - 5, 2 * WIDE_JOB] {
+            changed[i] = 1;
+        }
+        let a = changed.as_ptr() as usize;
+        let b = original.as_ptr() as usize;
+        for to in [4, first, first + 1, WIDE_JOB, WIDE_JOB + 1, 2 * WIDE_JOB + 1] {
+            let scans = vec![(0, 0, 0, 0, 0), (a, b, 5, 3, to), (a, a, 0, 0, 2)];
+            let mut expected = Vec::new();
+            let mut at = 3;
+            while at < to {
+                let end = (((at + 5) / PIECE + 1) * PIECE - 5).min(to);
+                if changed[at..end] != original[at..end] {
+                    expected.push((at, end - at));
+                }
+                at = end;
+            }
+            assert_eq!(find_pieces(scans), [vec![], expected, vec![]]);
+        }
+    }
+
+    #[test]
+    fn cut_and_join_keep_the_allocation_and_exact_coverage() {
+        let mut input = Vec::with_capacity(64);
+        input.extend([(8, 11), (0, 4), (5, 6), (4, 5), (10, 15), (3, 5), (16, 16), (90, 99)]);
+        let ptr = input.as_ptr();
+        let out = cut_ranges(input, 2, 13);
+        assert_eq!(out, [(2, 6), (8, 13)]);
+        assert_eq!(ptr, out.as_ptr());
+        assert!(cut_ranges(vec![(2, 6), (9, 10)], 6, 9).is_empty());
+        let hi = u64::MAX;
+        assert_eq!(joined(vec![(hi - 1, hi), (hi - 4, hi - 1)]), [(hi - 4, hi)]);
+    }
+
+    #[test]
+    fn refresh_and_exact_paths_partition_the_same_bytes_around_pending_writes() {
+        // Include writes crossing either boundary, adjacent and nested spans,
+        // duplicates, empty sets and combinations that cover the entire copy.
+        let choices = [
+            (0, 2), (0, 4), (2, 4), (3, 5), (3, 7), (4, 6),
+            (5, 8), (6, 7), (7, 9), (8, 9), (10, 12), (11, usize::MAX),
+        ];
+        for mask in 0..1 << choices.len() {
+            let mut pending = Vec::new();
+            for (i, &range) in choices.iter().enumerate().rev() {
+                if mask & (1 << i) != 0 {
+                    pending.push(range);
+                    if i % 4 == 0 {
+                        pending.push(range);
+                    }
+                }
+            }
+            let occupied = cut_ranges(pending.clone(), 2, 12);
+            pending.retain(|&(a, b)| a < 12 && b > 2);
+            let reference = outside(2, 12, pending.clone());
+            refresh_gaps(2, 12, &mut pending);
+            assert_eq!(pending, reference);
+            for x in 2..12 {
+                let expected = choices.iter().enumerate().any(|(i, &(a, b))| {
+                    mask & (1 << i) != 0 && a <= x && x < b
+                });
+                assert_eq!(occupied.iter().any(|&(a, b)| a <= x && x < b), expected);
+                assert_eq!(pending.iter().any(|&(a, b)| a <= x && x < b), !expected);
+            }
+        }
+    }
 
     #[test]
     fn outside_ranges_keeps_writes_across_gaps_and_skips_nested_writes() {

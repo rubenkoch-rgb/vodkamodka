@@ -42,9 +42,8 @@
 //! ours or the title's own translate them is tried and chosen while the
 //! title runs ([`adapt`]).
 //!
-//! Translating threads: the logical processors less two, at most 8 (the
-//! best of 4, 8, 16 and 32 at a heavy spot; more contend inside
-//! translation).
+//! Translating threads: half the logical processors, at most 8 by
+//! default. See [`threads`] for overrides and single-threaded cores.
 
 use super::*;
 use std::collections::VecDeque;
@@ -267,6 +266,17 @@ impl Front {
         }
     }
 
+    /// Append one blob, padded to the next word boundary.
+    #[inline]
+    fn append_bytes(&mut self, blob: &[u8]) {
+        let from = self.words.len();
+        self.words.resize(from + blob.len().div_ceil(8), 0);
+        // SAFETY: the words just made hold the bytes; plain data.
+        unsafe {
+            std::ptr::copy_nonoverlapping(blob.as_ptr(), self.words.as_mut_ptr().add(from).cast(), blob.len())
+        };
+    }
+
     /// [`Self::put`] of some words and then the bytes of some things.
     fn put_with(&mut self, op: u64, args: &[u64], blobs: &[&[u8]]) {
         if self.closed || self.recording.is_none() {
@@ -276,12 +286,7 @@ impl Front {
         self.words.push(0);
         self.words.extend_from_slice(args);
         for blob in blobs {
-            let from = self.words.len();
-            self.words.resize(from + blob.len().div_ceil(8), 0);
-            // SAFETY: the words just made hold the bytes; plain data.
-            unsafe {
-                std::ptr::copy_nonoverlapping(blob.as_ptr(), self.words.as_mut_ptr().add(from).cast(), blob.len())
-            };
+            self.append_bytes(blob);
         }
         let len = (self.words.len() - at - 1) as u64;
         self.words[at] = op | len << 16;
@@ -908,31 +913,40 @@ thread_local! {
 }
 
 fn threads() -> usize {
-    if let Ok(raw) = std::env::var("LARP_THIN_THREADS")
-        && let Ok(n) = raw.trim().parse::<usize>()
-        && n >= 1
-    {
+    let setting = std::env::var("LARP_THIN_THREADS").ok();
+    let logical = std::thread::available_parallelism().ok().map(|n| n.get());
+    translator_count(setting.as_deref(), logical, |n| !fast_cores() && crate::cpucores::tune(n))
+}
+
+fn translator_count(setting: Option<&str>, logical: Option<usize>, tune: impl FnOnce(usize) -> bool) -> usize {
+    if let Some(n) = setting.and_then(|s| s.trim().parse::<usize>().ok()).filter(|&n| n >= 1) {
         return n.min(MOST_THREADS);
     }
-    let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
+    if let Some(cpus) = logical && tune(cpus) {
+        // #1367: leave two cores' worth of capacity for other threads.
+        return cpus.saturating_sub(2).clamp(2, 8);
+    }
     // Empirical 6C/12T A/B benchmark (Ryzen 6C/12T city pure-CPU): 6 translators
     // hit 43.00 median FPS (23.30 ms, cpu_med 6.00 ms) vs 40.80 FPS with 10
     // (+2.20 FPS / +5.4%) because 10 translators oversubscribe 6 physical cores
     // alongside the Xbox title threads. Half logical cores (6 on 12T, 8 on 16T+)
     // keeps both title and translator threads off each other's cores.
-    (cpus / 2).clamp(2, 8)
+    (logical.unwrap_or(8) / 2).clamp(2, 8)
+}
+
+fn fast_cores() -> bool {
+    matches!(
+        std::env::var("LARP_THIN_CORES").ok().as_deref().map(str::trim),
+        Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
+    )
 }
 
 fn start() {
-    let n = threads();
-    let boost_prio = !matches!(
-        std::env::var("LARP_THIN_PRIORITY").ok().as_deref().map(str::trim),
-        Some("0" | "normal" | "off" | "NORMAL" | "OFF")
-    );
-    let fast_cores = matches!(
-        std::env::var("LARP_THIN_CORES").ok().as_deref().map(str::trim),
-        Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
-    );
+    // Share the sizing decision with the table locks even if the threads
+    // that initialize the two have different affinity masks.
+    let n = lanes() - 1;
+    let boost_prio = super::translator_boosted();
+    let fast_cores = fast_cores();
     for i in 0..n {
         let worker = move || {
             TRANSLATOR.set(true);
@@ -1070,6 +1084,31 @@ fn promote_pending(
     first
 }
 
+/// A submission keeps direct lists and deferred recordings in one ordered
+/// sequence. The output allocation is only needed after the wait.
+enum SubmissionSlot {
+    Direct(This),
+    Deferred(Arc<Recording>),
+}
+
+type SubmissionSlots = smallvec::SmallVec<[SubmissionSlot; 8]>;
+
+fn resolve_slots(slots: SubmissionSlots) -> Vec<This> {
+    let mut out = Vec::with_capacity(slots.len());
+    for slot in slots {
+        match slot {
+            SubmissionSlot::Direct(list) => out.push(list),
+            SubmissionSlot::Deferred(recording) => {
+                let back = recording.back();
+                if !back.is_null() {
+                    out.push(back);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The lists of ours for the title lists of a submission, in order, each
 /// translated to its end (lists not written down as they are).
 ///
@@ -1086,13 +1125,11 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let mut sleep_us = 0u64;
     let mut inline_lists = 0usize;
     let mut waits = 0usize;
-    let mut out = Vec::with_capacity(lists.len());
-    let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
-    let mut pending: Vec<Arc<Recording>> = Vec::new();
+    let mut slots = SubmissionSlots::with_capacity(lists.len());
+    let mut pending = smallvec::SmallVec::<[Arc<Recording>; 8]>::new();
     for &l in lists {
         if !is_front(l) {
-            out.push(l);
-            slots.push(None);
+            slots.push(SubmissionSlot::Direct(l));
             continue;
         }
         let front = front(l);
@@ -1107,8 +1144,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             if !recording.done() {
                 pending.push(recording.clone());
             }
-            out.push(std::ptr::null());
-            slots.push(Some(recording));
+            slots.push(SubmissionSlot::Deferred(recording));
         }
     }
     let closed_us = if threshold != 0 { thin_t0.elapsed().as_micros() as u64 } else { 0 };
@@ -1164,7 +1200,8 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     }
     drop(priority);
     let last_done = if threshold != 0 && thin_t0.elapsed().as_micros() >= u128::from(threshold) {
-        slots.iter().flatten().filter_map(|r| {
+        slots.iter().filter_map(|slot| {
+            let SubmissionSlot::Deferred(r) = slot else { return None };
             let t = *held(&r.inner).trace.as_deref()?;
             let finished = t.finished?;
             (finished >= thin_t0).then_some((finished, t, r.translated.load(Acquire)))
@@ -1172,18 +1209,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     } else {
         None
     };
-    let mut final_out = Vec::with_capacity(out.len());
-    for (i, slot) in slots.into_iter().enumerate() {
-        match slot {
-            None => final_out.push(out[i]),
-            Some(recording) => {
-                let back = recording.back();
-                if !back.is_null() {
-                    final_out.push(back);
-                }
-            }
-        }
-    }
+    let final_out = resolve_slots(slots);
     let total_us = thin_t0.elapsed().as_micros() as u64;
     crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
     if threshold != 0 && total_us >= threshold {
@@ -1581,29 +1607,45 @@ fn group_record_size(kind: u32) -> Option<usize> {
 const MOST_GROUPS: u32 = 256;
 const MOST_RECORDS: u32 = 1024;
 
+/// Validate every group before appending any words or retaining resources.
+fn group_payload_words(groups: &[Group]) -> Option<usize> {
+    if groups.is_empty() {
+        return None;
+    }
+    groups.iter().try_fold(2 + groups.len(), |words, g| {
+        let size = group_record_size(g.kind)?;
+        if g.count > MOST_RECORDS || (g.count != 0 && g.records.is_null()) {
+            return None;
+        }
+        Some(words + (size * g.count as usize).div_ceil(8))
+    })
+}
+
 /// The groups and their records copied: `(count, carried)`, then per group
 /// its kind and count, then the records. Not carried (a group of a kind
 /// unknown, too many): null groups, which `crate::barriers` takes as a full
 /// barrier.
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
-    let carried = !groups.is_null() && count > 0 && count <= MOST_GROUPS && {
-        // SAFETY: the title passes `count` groups.
-        let gs = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
-        gs.iter().all(|g| {
-            group_record_size(g.kind).is_some() && (g.count == 0 || (!g.records.is_null() && g.count <= MOST_RECORDS))
-        })
-    };
-    if !carried {
-        front(this).put(BARRIER_GROUPS, &[u64::from(count), 0]);
+    let f = front(this);
+    if f.closed || f.recording.is_none() {
         return;
     }
-    // SAFETY: as above.
-    let gs = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
-    let f = front(this);
-    let mut heads: Vec<u64> = Vec::with_capacity(gs.len());
-    let mut blobs: Vec<&[u8]> = Vec::with_capacity(gs.len());
+    let gs = if !groups.is_null() && count > 0 && count <= MOST_GROUPS {
+        // SAFETY: the title passes `count` groups.
+        unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) }
+    } else {
+        &[]
+    };
+    let Some(len) = group_payload_words(gs) else {
+        f.put(BARRIER_GROUPS, &[u64::from(count), 0]);
+        return;
+    };
+    // Keep headers contiguous, then append each group's records directly.
+    // Hand the command to the translator only once it is complete.
+    f.words.reserve(1 + len);
+    f.words.extend_from_slice(&[BARRIER_GROUPS | (len as u64) << 16, u64::from(count), 1]);
+    f.words.extend(gs.iter().map(|g| u64::from(g.kind) | u64::from(g.count) << 32));
     for g in gs {
-        heads.push(u64::from(g.kind) | u64::from(g.count) << 32);
         let size = group_record_size(g.kind).unwrap_or(0);
         let bytes = bytes_of(g.records, size * g.count as usize);
         // Retain every `ID3D12Resource*` referenced by texture (offset 24, stride 64)
@@ -1621,11 +1663,26 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                 f.retain(raw as This);
             }
         }
-        blobs.push(bytes);
+        f.append_bytes(bytes);
     }
-    let mut args = vec![u64::from(count), 1];
-    args.extend_from_slice(&heads);
-    f.put_with(BARRIER_GROUPS, &args, &blobs);
+    if f.words.len() >= chunk() {
+        f.hand_over();
+    }
+}
+
+/// Rebuild the descriptors for one call. Their records borrow the command
+/// words until the back list has consumed them.
+#[inline]
+fn recorded_groups(w: &[u64], n: usize) -> smallvec::SmallVec<[Group; 16]> {
+    let mut groups = smallvec::SmallVec::with_capacity(n);
+    let mut from = 2 + n;
+    for &head in &w[2..2 + n] {
+        let (kind, count) = (head as u32, (head >> 32) as u32);
+        let bytes = group_record_size(kind).unwrap_or(0) * count as usize;
+        groups.push(Group { kind, count, records: at(w, from, bytes) });
+        from += bytes.div_ceil(8);
+    }
+    groups
 }
 
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
@@ -1868,15 +1925,7 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                     super::barrier_groups(list, n as u32, std::ptr::null());
                     continue;
                 }
-                let mut groups: Vec<Group> = Vec::with_capacity(n);
-                let mut from = 2 + n;
-                for k in 0..n {
-                    let head = w[2 + k];
-                    let (kind, count) = (head as u32, (head >> 32) as u32);
-                    let bytes = group_record_size(kind).unwrap_or(0) * count as usize;
-                    groups.push(Group { kind, count, records: at(w, from, bytes) });
-                    from += bytes.div_ceil(8);
-                }
+                let groups = recorded_groups(w, n);
                 super::barrier_groups(list, n as u32, groups.as_ptr().cast());
             }
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
@@ -2031,10 +2080,46 @@ const MINE: [(usize, *const ()); 56] = [
 mod scheduler_tests {
     use super::*;
 
+    #[test]
+    fn translator_sizing_keeps_overrides_and_unknown_cpu_fallback() {
+        let never = |_: usize| -> bool { panic!("explicit or unknown counts must skip topology detection") };
+        assert_eq!(translator_count(Some(" 3 "), Some(8), never), 3);
+        assert_eq!(translator_count(Some("999"), Some(8), never), MOST_THREADS);
+        assert_eq!(translator_count(None, None, never), 4);
+        for (n, original, tuned) in [(6, 3, 4), (8, 4, 6), (10, 5, 8), (16, 8, 8)] {
+            assert_eq!(translator_count(None, Some(n), |_| false), original);
+            assert_eq!(translator_count(None, Some(n), |_| true), tuned);
+        }
+        assert_eq!(translator_count(Some("0"), Some(4), |_| false), 2);
+    }
+
     fn job(required: bool) -> Arc<Recording> {
         let r = Arc::new(Recording::new(0));
         r.required.store(required, Release);
         r
+    }
+
+    #[test]
+    fn resolving_mixed_submissions_preserves_order_duplicates_and_null_rules() {
+        let direct = std::ptr::without_provenance::<u8>(1) as This;
+        let back = std::ptr::without_provenance::<u8>(2) as This;
+        let ready = job(false);
+        ready.back_ptr.store(back as usize, Release);
+        for repeats in [0, 1, 2, 20] {
+            let mut slots = SubmissionSlots::new();
+            let mut expected = Vec::new();
+            for _ in 0..repeats {
+                slots.push(SubmissionSlot::Direct(direct));
+                slots.push(SubmissionSlot::Deferred(job(false)));
+                slots.push(SubmissionSlot::Deferred(ready.clone()));
+                slots.push(SubmissionSlot::Direct(std::ptr::null()));
+                expected.extend([direct, back, std::ptr::null()]);
+            }
+            assert_eq!(slots.spilled(), repeats > 2);
+            assert_eq!(resolve_slots(slots), expected);
+            assert_eq!(Arc::strong_count(&ready), 1);
+        }
+        ready.back_ptr.store(0, Release);
     }
 
     #[test]
@@ -2458,6 +2543,113 @@ mod table_lock_tests {
         assert!(!free(6) && !free(9));
         drop(rewrite);
         assert!(free(6) && free(9) && !rewriting());
+    }
+}
+
+#[cfg(test)]
+mod barrier_stream_tests {
+    use super::*;
+
+    #[test]
+    fn large_group_is_handed_over_as_one_complete_command() {
+        let mut list = upload_tests::closed_list();
+        list.thin.begin(0, std::ptr::null());
+        let recording = list.thin.recording.clone().unwrap();
+        // Keep the worker from consuming the chunk under test.
+        held(&recording.inner).scheduled = true;
+        let records = [0xababababu64; 2 * MOST_RECORDS as usize];
+        let group = Group { kind: 0, count: MOST_RECORDS, records: records.as_ptr().cast() };
+        let gs = vec![group; chunk().div_ceil(records.len())];
+        barrier_groups((&raw mut *list).cast_const().cast(), gs.len() as u32, gs.as_ptr().cast());
+        assert!(list.thin.words.is_empty());
+        let inner = held(&recording.inner);
+        assert_eq!(inner.chunks.len(), 1);
+        let mut stream = commands(&inner.chunks[0]);
+        assert_eq!(stream.next().unwrap().0, RESET);
+        let (op, words) = stream.next().unwrap();
+        assert_eq!(op, BARRIER_GROUPS);
+        assert_eq!(words[..2], [gs.len() as u64, 1]);
+        let (headers, data) = words[2..].split_at(gs.len());
+        assert!(headers.iter().all(|&h| h == u64::from(MOST_RECORDS) << 32));
+        assert_eq!(data.len(), gs.len() * records.len());
+        assert!(data.chunks_exact(records.len()).all(|bytes| bytes == records));
+        assert!(stream.next().is_none());
+    }
+
+    #[test]
+    fn grouped_barriers_preserve_payload_order_and_resource_references() {
+        extern "system" fn stub_ref(_: This) -> u32 { 1 }
+        static TABLE: Table<8> = {
+            let mut f = object::missing_table::<{ object::PIPELINE }, 8>();
+            f[1] = stub_ref as *const ();
+            f[2] = stub_ref as *const ();
+            Table(f)
+        };
+        let texture = Object::new(&TABLE);
+        let buffer = Object::new(&TABLE);
+        let tex = std::ptr::from_ref(&texture) as u64;
+        let buf = std::ptr::from_ref(&buffer) as u64;
+        let globals = [1u64, 2, 3, 4];
+        let textures = [5u64, 6, 7, tex, 9, 10, 11, 12];
+        let buffers = [13u64, 14, buf, 16, 17];
+        let gs = [
+            Group { kind: 0, count: 2, records: globals.as_ptr().cast() },
+            Group { kind: 1, count: 1, records: textures.as_ptr().cast() },
+            Group { kind: 0, count: 0, records: std::ptr::null() },
+            Group { kind: 2, count: 1, records: buffers.as_ptr().cast() },
+        ];
+        let mut list = upload_tests::closed_list();
+        list.thin.begin(0, std::ptr::null());
+        let this: This = (&raw mut *list).cast_const().cast();
+        barrier_groups(this, 4, gs.as_ptr().cast());
+        assert_eq!(list.thin.refs, [tex as usize, buf as usize]);
+        let (op, words) = commands(&list.thin.words).nth(1).unwrap();
+        assert_eq!(op, BARRIER_GROUPS);
+        assert_eq!(words[..6], [4, 1, 2 << 32, 1 << 32 | 1, 0, 1 << 32 | 2]);
+        assert_eq!(words[6..10], globals);
+        assert_eq!(words[10..18], textures);
+        assert_eq!(words[18..], buffers);
+        let rebuilt = recorded_groups(words, 4);
+        assert!(!rebuilt.spilled());
+        for ((actual, original), offset) in rebuilt.iter().zip(gs).zip([6, 10, 18, 18]) {
+            assert_eq!((actual.kind, actual.count), (original.kind, original.count));
+            let pointer = if original.count == 0 { std::ptr::null() } else { words[offset..].as_ptr().cast() };
+            assert_eq!(actual.records, pointer);
+        }
+    }
+
+    #[test]
+    fn large_group_arrays_spill_and_invalid_calls_keep_the_full_barrier() {
+        let mut list = upload_tests::closed_list();
+        list.thin.begin(0, std::ptr::null());
+        let recording = list.thin.recording.clone().unwrap();
+        held(&recording.inner).scheduled = true;
+        let this: This = (&raw mut *list).cast_const().cast();
+        let empty = Group { kind: 0, count: 0, records: std::ptr::null() };
+        let gs = [empty; MOST_GROUPS as usize + 1];
+        for n in [16, 17, MOST_GROUPS as usize] {
+            list.thin.words.clear();
+            barrier_groups(this, n as u32, gs.as_ptr().cast());
+            list.thin.hand_over();
+            let stream = held(&recording.inner).chunks.pop().unwrap();
+            let (_, words) = commands(&stream).next().unwrap();
+            let rebuilt = recorded_groups(words, n);
+            assert_eq!(rebuilt.len(), n);
+            assert_eq!(rebuilt.spilled(), n > 16);
+            assert!(rebuilt.iter().all(|g| g.records.is_null()));
+        }
+        for bad in [
+            Group { kind: 3, ..empty },
+            Group { kind: 1, count: 1, ..empty },
+            Group { count: MOST_RECORDS + 1, records: gs.as_ptr().cast(), ..empty },
+        ] {
+            list.thin.words.clear();
+            barrier_groups(this, 2, [empty, bad].as_ptr().cast());
+            assert_eq!(list.thin.words, [BARRIER_GROUPS | 2 << 16, 2, 0]);
+        }
+        list.thin.words.clear();
+        barrier_groups(this, MOST_GROUPS + 1, gs.as_ptr().cast());
+        assert_eq!(list.thin.words, [BARRIER_GROUPS | 2 << 16, u64::from(MOST_GROUPS + 1), 0]);
     }
 }
 

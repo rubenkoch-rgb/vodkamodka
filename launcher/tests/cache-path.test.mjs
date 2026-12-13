@@ -8,7 +8,7 @@ import { pathFields, gameTabPathKeys } from '../src/controls.ts'
 
 // Run delegated handlers and readiness redraws against deferred IPC, without Tauri.
 const main = ts.createSourceFile('main.ts', readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest)
-const names = ['launchProcess', 'saveConfig', 'wireEvents', 'runAction', 'changePath', 'savePath', 'pickPath', 'setUpdateEditingLocked',
+const names = ['launchProcess', 'matchesPreparation', 'saveConfig', 'wireEvents', 'runAction', 'changePath', 'savePath', 'pickPath', 'setUpdateEditingLocked',
   'refreshReady', 'pathIndicator', 'renderPathSettingRow', 'replaceContent']
 const handlers = main.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
 assert.equal(handlers.length, names.length)
@@ -29,7 +29,8 @@ function fixture() {
   const label = {}, dot = {}
   const state = {
     pathFields, gameTabPathKeys, pathStates: { cacheDir: { state: 'missing', detail: 'Not set' } },
-    config: { paths: { cacheDir: input.value } }, ready: false, pathsReady: () => true,
+    config: { paths: { cacheDir: input.value }, launch: { anisotropy: 'default', waterResolve: false } },
+    ready: false, pathsReady: () => true, shaderRun: undefined,
     updateInstalling: false, updateRevision: 0, cacheEdit: undefined, capturingBind: null, capturedButton: null,
     tab: 'Settings', settingsTab: 'game', HTMLElement, icons: {}, t: String, tx: String, esc: String, backendText: String,
     el: id => ({ 'path-cacheDir': input, 'open-cache': button, 'path-state-cacheDir': label, 'path-dot-cacheDir': dot })[id],
@@ -286,7 +287,18 @@ test('launch waits for the latest cache folder or cancels if it fails or changes
     }
     await launch
     assert.deepEqual(s.started, result === 'success' ? ['F:/second'] : [])
+    assert.equal(s.shaderRun?.input.paths.cacheDir, result === 'success' ? 'F:/second' : undefined)
     assert.equal(s.starting, false)
+  }
+})
+
+test('a missing cache discovered on Open invalidates only the matching shader history', async () => {
+  for (const path of ['F:/old', 'G:/other']) {
+    const s = fixture()
+    s.shaderRun = { input: { paths: { cacheDir: path } } }
+    s.invoke = async () => { throw new Error('folder missing') }
+    await assert.rejects(s.runAction('open-cache'), /folder missing/)
+    assert.equal(s.shaderRun?.input.paths.cacheDir, path === 'F:/old' ? undefined : path)
   }
 })
 

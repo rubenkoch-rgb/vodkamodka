@@ -38,7 +38,7 @@
 
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::IDXGIFactory2;
@@ -75,6 +75,8 @@ const fn dlssg_result_ok(result: i32) -> bool {
 const BUFFER_DEPTH: u32 = 0;
 const BUFFER_MOTION_VECTORS: u32 = 1;
 const BUFFER_HUDLESS: u32 = 2;
+/// Streamline 2.14.16 sl_core_types.h, single-channel UI opacity.
+const BUFFER_UI_ALPHA: u32 = 69;
 
 /// `ResourceLifecycle::eOnlyValidNow`: Streamline copies the resource on
 /// the list it is tagged with.
@@ -534,6 +536,45 @@ fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
     s.encode_wide().chain(Some(0)).collect()
 }
 
+#[derive(Default)]
+struct LogCounts {
+    dynamic_mfg: [AtomicU64; 2],
+    skip_messages: AtomicU64,
+}
+
+impl LogCounts {
+    /// Some drivers repeat this one status on every present (#1059).
+    /// Keep the first few and powers of two separately for each severity.
+    /// Leave other statuses, extra error details and skipped presents visible.
+    fn should_log(&self, kind: u32, text: &str) -> bool {
+        if text.contains("will skip the present") || text.contains("Skipping the present")
+            || text.contains("Skipping present")
+        {
+            self.skip_messages.fetch_add(1, Relaxed);
+            return true;
+        }
+        if matches!(kind, 1 | 2)
+            && text.trim_end_matches('.').ends_with("setDynamicMFGParams failed with status 1")
+        {
+            let n = self.dynamic_mfg[(kind - 1) as usize].fetch_add(1, Relaxed).wrapping_add(1);
+            return n <= 3 || n.is_power_of_two();
+        }
+        true
+    }
+
+    fn totals(&self) -> (u64, u64) {
+        let mfg = self.dynamic_mfg[0].load(Relaxed).wrapping_add(self.dynamic_mfg[1].load(Relaxed));
+        (self.skip_messages.load(Relaxed), mfg)
+    }
+}
+
+static LOG_COUNTS: std::sync::LazyLock<LogCounts> = std::sync::LazyLock::new(LogCounts::default);
+
+/// Cumulative SDK message counts, not a count of lost frames.
+pub(crate) fn log_counts() -> (u64, u64) {
+    LOG_COUNTS.totals()
+}
+
 unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     if message.is_null() {
         return;
@@ -541,6 +582,9 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     // SAFETY: Streamline's terminated message, for the call.
     let text = unsafe { CStr::from_ptr(message) }.to_string_lossy();
     let text = text.trim_end();
+    if !LOG_COUNTS.should_log(kind, text) {
+        return;
+    }
     match kind {
         2 => tracing::error!("Streamline: {text}"),
         1 => tracing::warn!("Streamline: {text}"),
@@ -868,10 +912,17 @@ pub(crate) struct Tag<'a> {
     pub extent: Extent,
 }
 
-/// Tags frame `frame`'s depth, motion vectors and (if there is one) its
-/// HUD-less picture on `list`, which runs before its present: Streamline
-/// copies each there.
-pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vectors: Tag, hudless: Option<Tag>) -> bool {
+/// Streamline copies the inputs on this list before present. The optional
+/// opacity mask is in the same state and covers the same extent as the
+/// HUD-less picture. Never tag it without that picture.
+pub(crate) fn tag(
+    frame: u64,
+    list: &ID3D12GraphicsCommandList,
+    depth: Tag,
+    vectors: Tag,
+    hudless: Option<Tag>,
+    ui_alpha: Option<&ID3D12Resource>,
+) -> bool {
     let Some(api) = api() else { return false };
     let Some(token) = token(api, frame) else { return false };
     let resource = |t: &Tag| {
@@ -900,8 +951,12 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
         Some((resource(&depth), BUFFER_DEPTH, depth.extent)),
         Some((resource(&vectors), BUFFER_MOTION_VECTORS, vectors.extent)),
         hudless.as_ref().map(|h| (resource(h), BUFFER_HUDLESS, h.extent)),
+        hudless.as_ref().zip(ui_alpha).map(|(h, texture)| {
+            let mask = Tag { texture, state: h.state, extent: h.extent };
+            (resource(&mask), BUFFER_UI_ALPHA, mask.extent)
+        }),
     ];
-    let mut tags = std::array::from_fn::<ResourceTag, 3, _>(|_| ResourceTag {
+    let mut tags = std::array::from_fn::<ResourceTag, 4, _>(|_| ResourceTag {
         base: Base::new(Guid(0x4c6a5aad, 0xb445, 0x496c, [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53]), 1),
         resource: std::ptr::null_mut(),
         kind: 0,
@@ -927,9 +982,13 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
     result == 0
 }
 
-/// The DLSS-G options last given: 0 for none yet, else 1 + mode * 8 +
-/// frames generated.
+/// Last accepted options, zero before the first call.
 static GIVEN: AtomicU32 = AtomicU32::new(0);
+
+fn options_key(on: bool, count: u32, recompose: bool) -> u32 {
+    1 + count + 8 * u32::from(on) + 16 * u32::from(recompose)
+}
+
 /// If Streamline rejected a higher requested `num_frames_to_generate` (e.g.
 /// 3x/4x on a card whose driver caps DLSS-G at 2x), remember the stepped-down
 /// maximum so we don't churn `slDLSSGSetOptions` on every present.
@@ -947,7 +1006,7 @@ pub(crate) fn stepped_down_max() -> Option<u32> {
 /// are kept while it is off, so it comes back without a stall.
 /// Returns `Some(active_count)` on success (possibly stepped down to what the
 /// card supports), or `None` if Streamline refused even 1 generated frame.
-pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
+pub(crate) fn dlssg(on: bool, count: u32, recompose: bool) -> Option<u32> {
     let api = api()?;
     let requested = count.max(1);
     let effective = if on {
@@ -956,7 +1015,7 @@ pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
     } else {
         requested
     };
-    let key = 1 + u32::from(on) * 8 + effective;
+    let key = options_key(on, effective, recompose);
     if GIVEN.load(Relaxed) == key {
         return Some(effective);
     }
@@ -983,7 +1042,7 @@ pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
             on_error_callback: std::ptr::null(),
             reserved15: 2,
             queue_parallelism_mode: 0,
-            enable_user_interface_recomposition: 0,
+            enable_user_interface_recomposition: u8::from(recompose),
             dynamic_target_frame_rate: 0.0,
         };
         // SAFETY: options of the SDK's layout, alive for the call.
@@ -997,11 +1056,13 @@ pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
                     "Streamline: stepped DLSS-G generated frame count down to what this card supports"
                 );
             }
-            GIVEN.store(1 + u32::from(on) * 8 + try_count, Relaxed);
-            tracing::debug!(on, count = try_count, result, "Streamline: DLSS-G options given");
+            GIVEN.store(options_key(on, try_count, recompose), Relaxed);
+            tracing::debug!(on, count = try_count, recompose, result, "Streamline: DLSS-G options given");
             return Some(try_count);
         }
-        if on && try_count > 1 {
+        // A refusal of the optional UI path says nothing about supported
+        // frame counts. The caller drops that path before the next present.
+        if on && !recompose && try_count > 1 {
             try_count -= 1;
             continue;
         }
@@ -1015,14 +1076,14 @@ pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
 /// retries without calling `slDLSSGSetOptions` twice on the same frame (#227).
 ///
 /// This frame calls `slDLSSGSetOptions(Off)` once and leaves `GIVEN` in the off
-/// state; the next present's `dlssg(true, count)` call sees `GIVEN != on` and
+/// state; the next present's enable call sees `GIVEN != on` and
 /// re-enables DLSS-G cleanly on frame N+1. Returns the count for that next
 /// request, or `None` if Streamline is unavailable or refused the off call.
 pub(crate) fn dlssg_rearm(count: u32) -> Option<u32> {
     // A failed off call must also invalidate the cached on state so the
     // next present retries instead of reporting a cache hit.
     GIVEN.store(0, Relaxed);
-    dlssg(false, 1)?;
+    dlssg(false, 1, false)?;
     let requested = count.clamp(1, 3);
     let cap = STEPPED_DOWN_MAX.load(Relaxed);
     Some(if cap > 0 { requested.min(cap) } else { requested })
@@ -1035,7 +1096,7 @@ pub(crate) fn resizing() {
     if !active() {
         return;
     }
-    let _ = dlssg(false, 1);
+    let _ = dlssg(false, 1, false);
     GIVEN.store(0, Relaxed);
 }
 
@@ -1104,6 +1165,35 @@ pub(crate) fn dlssg_state() -> Option<(u32, u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::{dlss_int8_ini, dlss_int8_modes};
+
+    #[test]
+    fn cached_options_distinguish_ui_changes_and_frame_count_step_downs() {
+        let mut keys = std::collections::HashSet::new();
+        for count in 1..=5 {
+            for (on, recompose) in [(false, false), (true, false), (true, true)] {
+                let key = super::options_key(on, count, recompose);
+                assert_ne!(key, 0);
+                assert!(keys.insert(key));
+            }
+        }
+    }
+
+    #[test]
+    fn only_repeated_dynamic_mfg_status_one_is_sampled() {
+        let counts = super::LogCounts::default();
+        let message = "[sl.dlss_g] setDynamicMFGParams failed with status 1";
+        let kept = (1..=24_248).filter(|_| counts.should_log(2, message)).count();
+        assert_eq!(kept, 16);
+        assert!(counts.should_log(1, message));
+        assert!(counts.should_log(0, message));
+        for suffix in ["0", "7", " (device removed)", " and another error"] {
+            assert!(counts.should_log(2, &format!("{message}{suffix}")));
+        }
+        assert!(counts.should_log(2, "Out of order frame - will skip the present"));
+        assert!(counts.should_log(1, "Skipping the present"));
+        assert!(counts.should_log(2, "Skipping present"));
+        assert_eq!(counts.totals(), (3, 24_249));
+    }
 
     #[test]
     fn dlss_int8_accepts_modes_and_aliases_case_insensitively() {

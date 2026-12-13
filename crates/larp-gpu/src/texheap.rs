@@ -58,6 +58,7 @@ unsafe extern "C" {
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
     // LarpCity PR #5691: heap compaction.
+    fn larp_d3d12ma_revision(heaps: *mut c_void) -> u64;
     fn larp_d3d12ma_where(heaps: *mut c_void, texture: *mut c_void, heap: *mut u64, taken: *mut u64, size: *mut u64);
     fn larp_d3d12ma_sparse(heaps: *mut c_void, most: u64, sparse: *mut u64, cap: u64, count: *mut u64, free: *mut u64);
     fn larp_d3d12ma_relocate(
@@ -67,6 +68,7 @@ unsafe extern "C" {
         state: i32,
         texture: *mut *mut c_void,
         bytes: *mut u64,
+        refusal: *mut u32,
     ) -> HRESULT;
     #[cfg(test)]
     fn larp_d3d12ma_info_key_equal(a: *const D3D12_RESOURCE_DESC, b: *const D3D12_RESOURCE_DESC) -> i32;
@@ -272,17 +274,32 @@ pub(crate) fn sparse(most_milli: u64, cap: usize) -> Option<(Vec<u64>, u64)> {
     Some((heaps, free))
 }
 
+/// Changes to the non-target pools, including equal-size replacements.
+/// A temporary allocation rejected before a piece is made leaves it alone.
+pub(crate) fn revision() -> Option<u64> {
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    // SAFETY: the allocator lives for the run. Only reads an atomic counter.
+    Some(unsafe { larp_d3d12ma_revision(allocator.raw) })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MoveRefusal {
+    NoSpace,
+    RejectedHeap,
+    Other,
+}
+
 /// A texture like `old` (its description, in the copy-destination state),
 /// placed in the free space of a heap that holds more than `old`'s heap: no
-/// heap is made for it. `None` where there is no such room, or `old` was not
-/// placed in a pool's heap. `old` is left as it is: the caller copies it into
+/// heap is made for it. `old` is left as it is: the caller copies it into
 /// the new texture and lets it go, and its heap empties with the last.
 /// (LarpCity PR #5691: heap compaction.)
-pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option<(ID3D12Resource, u64)> {
+pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Result<(ID3D12Resource, u64), MoveRefusal> {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST;
-    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let allocator = ALLOCATOR.get().and_then(Option::as_ref).ok_or(MoveRefusal::Other)?;
     let mut texture = std::ptr::null_mut();
     let mut bytes = 0u64;
+    let mut refusal = 0u32;
     // SAFETY: the allocator, the device and `old` are live; the out pointers
     // are ours.
     let made = unsafe {
@@ -293,14 +310,19 @@ pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option
             D3D12_RESOURCE_STATE_COPY_DEST.0,
             &mut texture,
             &mut bytes,
+            &mut refusal,
         )
     };
     if made.is_err() || texture.is_null() {
-        return None;
+        return Err(match refusal {
+            1 => MoveRefusal::NoSpace,
+            2 => MoveRefusal::RejectedHeap,
+            _ => MoveRefusal::Other,
+        });
     }
     crate::made::at("texture moved to a fuller heap", bytes);
     // SAFETY: a reference the call gave us.
-    Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
+    Ok((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
 }
 
 /// Whether the pools' heaps hold enough free space for their textures to be
@@ -323,19 +345,40 @@ const COMPACT_SLACK_BLOCKS: u64 = 3;
 /// allocator's heaps (the rest are heaps of one texture); `None` before
 /// the first texture. A pass over the heaps: for a line, not a frame.
 pub(crate) fn blocks() -> Option<[u64; 3]> {
-    block_usage().map(|[count, pooled, all, _]| [count, pooled, all])
+    let [count, pooled] = pool_blocks()?;
+    let [all, _] = bytes()?;
+    Some([count, pooled, all])
 }
 
-/// Same pass, including allocated bytes for compaction.
-pub(crate) fn block_usage() -> Option<[u64; 4]> {
+fn pool_blocks() -> Option<[u64; 2]> {
     let allocator = ALLOCATOR.get()?.as_ref()?;
-    let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
+    let (mut count, mut pooled) = (0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
-    unsafe {
-        larp_d3d12ma_blocks(allocator.raw, &mut count, &mut pooled);
-        larp_d3d12ma_bytes(allocator.raw, &mut all, &mut taken);
+    unsafe { larp_d3d12ma_blocks(allocator.raw, &mut count, &mut pooled) };
+    Some([count, pooled])
+}
+
+/// Check the allocator's counters before taking the locks to walk every
+/// pool. Even all heaps together must have three blocks free to compact.
+pub(crate) fn fragmented(card_over: bool) -> bool {
+    let Some(totals) = bytes() else { return false };
+    fragmented_with(totals, block(), card_over, pool_blocks)
+}
+
+fn fragmented_with(
+    [all, taken]: [u64; 2],
+    block: u64,
+    card_over: bool,
+    pools: impl FnOnce() -> Option<[u64; 2]>,
+) -> bool {
+    if block == 0 || all.saturating_sub(taken) < block * COMPACT_SLACK_BLOCKS {
+        return false;
     }
-    Some([count, pooled, all, taken])
+    let Some([_, pooled]) = pools() else { return false };
+    // Heaps dedicated to one texture are full. Only count the pooled bytes
+    // when deciding whether a quarter of the space is stranded.
+    let pooled_taken = taken.saturating_sub(all.saturating_sub(pooled));
+    compaction_wanted(pooled, pooled_taken, block, card_over)
 }
 
 #[cfg(test)]
@@ -383,6 +426,20 @@ mod tests {
             let mut other = base;
             change(&mut other);
             assert!(!equal(&base, &other), "field {i}");
+        }
+    }
+
+    #[test]
+    fn compaction_skips_pool_walks_below_the_slack_floor() {
+        let b = BLOCK_COMPACT;
+        for over in [false, true] {
+            let skip = || panic!("too little space to justify walking the pools");
+            assert!(!fragmented_with([20 * b, 17 * b + 1], b, over, skip));
+            assert!(!fragmented_with([20 * b, 21 * b], b, over, skip));
+            // Three free blocks out of twelve pooled meet both gates, even
+            // with another eight blocks' worth in dedicated heaps.
+            assert!(fragmented_with([20 * b, 17 * b], b, over, || Some([12, 12 * b])));
+            assert_eq!(fragmented_with([20 * b, 17 * b], b, over, || Some([13, 13 * b])), over);
         }
     }
 
@@ -479,6 +536,20 @@ mod tests {
             let texture = ID3D12Resource::from_raw(texture);
             assert!(taken() > 0);
 
+            // #1468: one tiny texture, one pool heap with ample space.
+            // A second piece would land in that same heap, so the move
+            // must be refused without changing the pool's revision.
+            let revision = larp_d3d12ma_revision(heaps);
+            assert_ne!(revision, 0);
+            let (mut moved, mut bytes, mut refusal) = (std::ptr::null_mut(), 0, 0);
+            let result = larp_d3d12ma_relocate(
+                heaps, device.as_raw(), texture.as_raw(), D3D12_RESOURCE_STATE_COPY_DEST.0,
+                &mut moved, &mut bytes, &mut refusal,
+            );
+            assert!(result.is_err() && moved.is_null());
+            assert_eq!((bytes, refusal), (0, 2));
+            assert_eq!(larp_d3d12ma_revision(heaps), revision);
+
             // The sparse heaps' list cannot grow: none is found, nothing is free.
             let (mut sparse, mut count, mut free) = ([0u64; 4], 7, 7);
             larp_d3d12ma_fail_growths(1);
@@ -489,6 +560,7 @@ mod tests {
 
             drop(texture);
             assert_eq!(taken(), 0);
+            assert_ne!(larp_d3d12ma_revision(heaps), revision);
         }
     }
 

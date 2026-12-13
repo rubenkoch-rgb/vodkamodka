@@ -6,7 +6,8 @@
 //! the immediate samplers, and directly indexed heaps.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString};
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock, RwLock};
@@ -143,13 +144,26 @@ fn integer_format(f: DXGI_FORMAT) -> bool {
     )
 }
 
-/// The title's blend state as the host takes it: blending off on integer
-/// render targets. The console ignores blending there, and titles leave it
-/// on (the world sets it on an `R8_UINT` target), but D3D12 does not allow
-/// it: vkd3d-proton refuses such a pipeline with `E_INVALIDARG` ("using
-/// integer format is not supported"), and its draws are lost. With one
-/// description for every target, each target gets its own copy so the
-/// others keep theirs.
+/// Both pixel outputs feed RT0 when a blend factor uses source 1.
+fn dual_source(t: &D3D12_RENDER_TARGET_BLEND_DESC) -> bool {
+    t.BlendEnable.as_bool()
+        && [t.SrcBlend, t.DestBlend, t.SrcBlendAlpha, t.DestBlendAlpha]
+            .into_iter()
+            .any(|factor| {
+                matches!(
+                    factor,
+                    D3D12_BLEND_SRC1_COLOR
+                        | D3D12_BLEND_INV_SRC1_COLOR
+                        | D3D12_BLEND_SRC1_ALPHA
+                        | D3D12_BLEND_INV_SRC1_ALPHA
+                )
+            })
+}
+
+/// The console ignores blending on integer targets. The world enables it
+/// on an `R8_UINT` target, which causes vkd3d-proton to reject the pipeline
+/// with `E_INVALIDARG`. Expand shared blend descriptions so we can disable
+/// blending on those targets while preserving the other targets' settings.
 fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D12_BLEND_DESC {
     let count = (targets.NumRenderTargets as usize).min(8);
     let per_target = blend.IndependentBlendEnable.as_bool();
@@ -158,20 +172,34 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
             .BlendEnable
             .as_bool()
     };
-    if !(0..count).any(|i| integer_format(targets.RTFormats[i]) && blends(i)) {
-        return *blend;
-    }
     let mut host = *blend;
-    if !per_target {
-        host.IndependentBlendEnable = true.into();
-        host.RenderTarget = [blend.RenderTarget[0]; 8];
-    }
-    for i in 0..count {
-        if integer_format(targets.RTFormats[i]) {
-            host.RenderTarget[i].BlendEnable = false.into();
+    if (0..count).any(|i| integer_format(targets.RTFormats[i]) && blends(i)) {
+        if !per_target {
+            host.IndependentBlendEnable = true.into();
+            host.RenderTarget = [blend.RenderTarget[0]; 8];
+        }
+        for i in 0..count {
+            if integer_format(targets.RTFormats[i]) {
+                host.RenderTarget[i].BlendEnable = false.into();
+            }
+        }
+    } else if count == 1 && per_target && dual_source(&blend.RenderTarget[0]) {
+        // D3D12 can reject a dual-source PSO if even an unbound target
+        // still enables blending. Keep RT0 and the title's cache key intact.
+        for target in &mut host.RenderTarget[1..] {
+            target.BlendEnable = false.into();
         }
     }
     host
+}
+
+// Most of a graphics key's text describes the eight blend targets. Streams
+// differing elsewhere (e.g. sample mask) can reuse just that part (#725).
+// Keep four strings per thread and recycle the oldest on a miss.
+const RECENT_BLENDS: usize = 4;
+thread_local! {
+    static BLEND_TEXT: RefCell<VecDeque<(D3D12_BLEND_DESC, String)>> =
+        const { RefCell::new(VecDeque::new()) };
 }
 
 impl GraphicsState {
@@ -270,14 +298,15 @@ impl GraphicsState {
 
     fn format_description(&self) -> String {
         use std::fmt::Write as _;
-        let mut out = String::with_capacity(512);
+        let mut out = String::with_capacity(4096);
+        self.write_blend(&mut out);
         let bounds = if self.depth_bounds { " depth-bounds" } else { "" };
         let _ = write!(
             out,
-            "{:?} {} {:?} {:?}{bounds} [",
-            self.blend, self.sample_mask, self.rasterizer, self.depth,
+            " {} {:?} {:?}{bounds} [",
+            self.sample_mask, self.rasterizer, self.depth
         );
-        let mut input = String::with_capacity(64);
+        let mut input = String::with_capacity(if self.inputs.is_empty() { 0 } else { 64 });
         for (i, (e, name)) in self.inputs.iter().zip(&self.names).enumerate() {
             if i > 0 {
                 out.push_str(", ");
@@ -296,6 +325,27 @@ impl GraphicsState {
             self.strip_cut.0, self.topology.0, self.targets, self.depth_format.0, self.samples
         );
         out
+    }
+
+    fn write_blend(&self, out: &mut String) {
+        use std::fmt::Write as _;
+        BLEND_TEXT.with_borrow_mut(|blends| {
+            // Compare every field, including unbound targets, without reading
+            // padding. The key uses the original description before host_blend.
+            if let Some((_, text)) = blends.iter().rev().find(|(blend, _)| *blend == self.blend) {
+                out.push_str(text);
+                return;
+            }
+            let mut text = if blends.len() == RECENT_BLENDS {
+                blends.pop_front().unwrap().1
+            } else {
+                String::with_capacity(3072)
+            };
+            text.clear();
+            let _ = write!(text, "{:?}", self.blend);
+            out.push_str(&text);
+            blends.push_back((self.blend, text));
+        });
     }
 
     #[cfg(test)]
@@ -330,10 +380,10 @@ impl GraphicsState {
         )
     }
 
-    /// The targets it draws to, as text: their formats and the depth
-    /// format (`make::listed`'s choice of quad mask variants).
-    pub(crate) fn target_set(&self) -> String {
-        format!("{:?} {}", self.targets, self.depth_format.0)
+    /// Match all fields of the former debug string, including unused slots,
+    /// without formatting or allocating a string per pipeline during replay.
+    pub(crate) fn target_set(&self) -> (u32, [i32; 8], i32) {
+        (self.targets.NumRenderTargets, self.targets.RTFormats.map(|f| f.0), self.depth_format.0)
     }
 
     fn depth1(&self) -> D3D12_DEPTH_STENCIL_DESC1 {
@@ -842,6 +892,20 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
+/// Only bypass a driver attempt when both the device tier and the shader's
+/// requirement are known. SFI0 stores feature requirements, which have a
+/// different bit layout from the translator's internal shader flags.
+fn unsupported_inline_rays(tier: Option<D3D12_RAYTRACING_TIER>, dxil: &[u8]) -> bool {
+    if tier.is_none_or(|t| t.0 >= D3D12_RAYTRACING_TIER_1_1.0) {
+        return false;
+    }
+    const D3D_SHADER_REQUIRES_RAYTRACING_TIER_1_1: u64 = 0x10_0000;
+    let Ok(container) = larp_shader::Container::parse(dxil) else { return false };
+    container.part(larp_shader::FourCC::SFI0)
+        .and_then(|part| part.data.try_into().ok())
+        .is_some_and(|bits| u64::from_le_bytes(bits) & D3D_SHADER_REQUIRES_RAYTRACING_TIER_1_1 != 0)
+}
+
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
@@ -879,6 +943,11 @@ impl HostPipeline {
         if quad && compute.is_some() {
             return refuse("a quad mask variant of a compute pipeline", shaders);
         }
+        // Avoid translating the first stage to synthesize a quad mask for
+        // a mesh pipeline the device cannot run.
+        if mesh.is_some() && !host()?.mesh_shaders() {
+            return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
+        }
         // The variant's pixel stage where the pipeline has none.
         let quad_stage = match (quad, find("pixel"), mesh.or(find("vertex"))) {
             (true, None, Some(first)) => Some(super::quad_mask_stage(first)?),
@@ -898,9 +967,6 @@ impl HostPipeline {
             stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false)));
             stages
         };
-        if mesh.is_some() && !host()?.mesh_shaders() {
-            return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
-        }
         fn translation(s: &Shader, quad: bool, fallback: bool) -> Option<&Translated> {
             if quad {
                 s.quad_translated()
@@ -924,6 +990,19 @@ impl HostPipeline {
             return refuse("graphics state not kept (plain description)", shaders);
         }
         let host = host()?;
+        // On DXR 1.0 the replacement would fail at CreateComputePipelineState
+        // (#1217). Use the same fallback, including its own bindings and cache
+        // key, before building the replacement's root signature.
+        if compute.is_some() && can_fallback
+            && dxils[0].as_deref().is_some_and(|code| unsupported_inline_rays(host.raytracing_tier(), code))
+        {
+            static NOTICE: std::sync::Once = std::sync::Once::new();
+            NOTICE.call_once(|| tracing::warn!(
+                "host pipeline: compute replacements requiring DXR 1.1 will use the translation on this adapter. \
+                 Ray-traced shadows and reflections may be missing."
+            ));
+            return Self::build(shaders, g, quad, true);
+        }
         let any_stage_stores = stages.iter().any(|&(s, _, quad)| translation(s, quad, fallback).is_none_or(|t| t.stores));
         // System root SRVs bound to the same GPU VA in every stage (the heap's
         // shifts/strides tables and the title-memory directory): when both
@@ -1110,8 +1189,14 @@ impl HostPipeline {
                     });
                 }
             }
-            places.extend(super::samplers::places(&host.device, &t.static_samplers));
-            for (n, s) in t.static_samplers.iter().enumerate() {
+            let level = if visibility == D3D12_SHADER_VISIBILITY_PIXEL && !translated.replaced && !t.static_samplers.is_empty() {
+                crate::sampler::anisotropy()
+            } else {
+                0
+            };
+            let effective = super::samplers::filtered(&t.static_samplers, level);
+            places.extend(super::samplers::places(&host.device, &effective));
+            for (n, s) in effective.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(s.filter as i32),
                     AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
@@ -1940,6 +2025,74 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dual_source_blending_disables_only_unused_independent_targets() {
+        let mut g = GraphicsState::default();
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        g.blend.IndependentBlendEnable = true.into();
+        for target in &mut g.blend.RenderTarget {
+            target.BlendEnable = true.into();
+        }
+        assert_eq!(host_blend(&g.blend, &g.targets), g.blend);
+        for (field, factor) in [
+            (0, D3D12_BLEND_SRC1_COLOR),
+            (1, D3D12_BLEND_INV_SRC1_COLOR),
+            (2, D3D12_BLEND_SRC1_ALPHA),
+            (3, D3D12_BLEND_INV_SRC1_ALPHA),
+        ] {
+            let mut blend = g.blend;
+            let t = &mut blend.RenderTarget[0];
+            match field {
+                0 => t.SrcBlend = factor,
+                1 => t.DestBlend = factor,
+                2 => t.SrcBlendAlpha = factor,
+                _ => t.DestBlendAlpha = factor,
+            }
+            let mut expected = blend;
+            for target in &mut expected.RenderTarget[1..] {
+                target.BlendEnable = false.into();
+            }
+            let host = host_blend(&blend, &g.targets);
+            assert_eq!(host, expected);
+            assert_eq!(host_blend(&host, &g.targets), host);
+        }
+    }
+
+    #[test]
+    fn dual_source_blending_preserves_other_states_and_integer_rules() {
+        let mut g = GraphicsState::default();
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        g.blend.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC1_COLOR;
+        g.blend.RenderTarget[1].BlendEnable = true.into();
+        g.blend.IndependentBlendEnable = true.into();
+        assert_eq!(host_blend(&g.blend, &g.targets), g.blend);
+        g.blend.RenderTarget[0].BlendEnable = true.into();
+        g.blend.IndependentBlendEnable = false.into();
+        assert_eq!(host_blend(&g.blend, &g.targets), g.blend);
+        g.blend.IndependentBlendEnable = true.into();
+        g.targets.RTFormats[1] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        for n in [0, 2] {
+            g.targets.NumRenderTargets = n;
+            assert_eq!(host_blend(&g.blend, &g.targets), g.blend);
+        }
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8_UINT;
+        let mut expected = g.blend;
+        expected.RenderTarget[0].BlendEnable = false.into();
+        assert_eq!(host_blend(&g.blend, &g.targets), expected);
+
+        // A shared blend for mixed integer and normalized targets on vkd3d-proton.
+        g.targets.NumRenderTargets = 2;
+        g.blend.IndependentBlendEnable = false.into();
+        g.blend.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+        let host = host_blend(&g.blend, &g.targets);
+        assert!(host.IndependentBlendEnable.as_bool());
+        assert!(!host.RenderTarget[0].BlendEnable.as_bool());
+        assert_eq!(host.RenderTarget[1], g.blend.RenderTarget[0]);
+    }
+
+    #[test]
     fn pso_bind_trace_requires_a_positive_microsecond_threshold() {
         for raw in [None, Some(""), Some("  "), Some("0"), Some("-1"), Some("1.5"), Some("18446744073709551616")] {
             assert!(BindTrace::with_threshold(String::new(), parse_bind_trace_us(raw)).is_none(), "{raw:?}");
@@ -2115,6 +2268,21 @@ mod tests {
     }
 
     #[test]
+    fn inline_ray_fallback_requires_a_known_lower_tier_and_an_explicit_feature_bit() {
+        let code = |bits: u64| dxbc_container(&[(*b"SFI0", bits.to_le_bytes().to_vec())]);
+        let rays = code(0x210_c800);
+        let old = Some(D3D12_RAYTRACING_TIER_1_0);
+        assert!(unsupported_inline_rays(old, &rays));
+        assert!(unsupported_inline_rays(Some(D3D12_RAYTRACING_TIER_NOT_SUPPORTED), &rays));
+        assert!(!unsupported_inline_rays(Some(D3D12_RAYTRACING_TIER_1_1), &rays));
+        assert!(!unsupported_inline_rays(None, &rays));
+        assert!(!unsupported_inline_rays(old, &code(0x200_c800)));
+        assert!(!unsupported_inline_rays(old, &dxbc_container(&[(*b"SFI0", vec![255; 4])])));
+        assert!(!unsupported_inline_rays(old, &dxbc_container(&[(*b"DXIL", vec![255; 8])])));
+        assert!(!unsupported_inline_rays(old, b""));
+    }
+
+    #[test]
     fn zero_gs_rect_vs_table_is_sorted() {
         assert!(ZERO_GS_RECT_VS.windows(2).all(|w| w[0] < w[1]));
     }
@@ -2228,6 +2396,29 @@ mod tests {
     }
 
     #[test]
+    fn quad_target_keys_preserve_all_format_and_count_distinctions() {
+        let mut cases = Vec::new();
+        for count in [0, 1, 6, 8] {
+            for i in 0..8 {
+                for depth in [DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_D32_FLOAT] {
+                    for color in [DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_R8G8B8A8_UNORM] {
+                        let mut g = GraphicsState::default();
+                        g.targets.NumRenderTargets = count;
+                        g.targets.RTFormats[i] = color;
+                        g.depth_format = depth;
+                        cases.push((g.target_set(), format!("{:?} {}", g.targets, g.depth_format.0)));
+                    }
+                }
+            }
+        }
+        for (key, old) in &cases {
+            for (other, previous) in &cases {
+                assert_eq!(key == other, old == previous);
+            }
+        }
+    }
+
+    #[test]
     fn graphics_state_describe_matches_legacy_format() {
         let default_state = GraphicsState::default();
         assert_eq!(default_state.describe(), default_state.describe_legacy());
@@ -2252,6 +2443,66 @@ mod tests {
         custom.described.take();
         assert_eq!(custom.describe(), custom.describe_legacy());
         assert_eq!(custom.describe().as_ptr(), custom.describe().as_ptr());
+    }
+
+    #[test]
+    fn blend_descriptions_reuse_storage_and_keep_legacy_keys_after_eviction() {
+        let mut state = GraphicsState::default();
+        let shaders = [("vs", "1234567890abcdef"), ("ps", "fedcba0987654321")];
+        let check = |state: &GraphicsState| {
+            let old = state.describe_legacy();
+            assert_eq!(state.describe(), old);
+            let mut hash = blake3::Hasher::new();
+            for (stage, shader) in shaders {
+                hash.update(stage.as_bytes());
+                hash.update(shader.as_bytes());
+            }
+            hash.update(old.as_bytes());
+            assert_eq!(
+                super::super::make::key_of(shaders.into_iter(), Some(state)),
+                &hash.finalize().to_hex()[..32]
+            );
+        };
+        BLEND_TEXT.with_borrow_mut(VecDeque::clear);
+        check(&state);
+        let buffers = || {
+            BLEND_TEXT.with_borrow(|blends| {
+                blends.iter().map(|(_, text)| text.as_ptr()).collect::<Vec<_>>()
+            })
+        };
+        let original = buffers();
+        assert_eq!(original.len(), 1);
+        assert!(feed_subobject(&mut state, 9, 0x1234_5678u32));
+        check(&state);
+        assert_eq!(buffers(), original, "a different sample mask reuses the blend text");
+
+        // No targets are bound. All eight still contribute to the key.
+        let default = state.blend;
+        for i in 0..8 {
+            let mut blend = default;
+            blend.RenderTarget[i].RenderTargetWriteMask = 1;
+            assert!(feed_subobject(&mut state, 8, blend));
+            check(&state);
+        }
+        let retained = buffers();
+        assert_eq!(retained.len(), RECENT_BLENDS);
+        assert!(retained.contains(&original[0]), "cache misses reuse the oldest string");
+        for i in 8 - RECENT_BLENDS..8 {
+            let mut blend = default;
+            blend.RenderTarget[i].RenderTargetWriteMask = 1;
+            assert!(feed_subobject(&mut state, 8, blend));
+            check(&state);
+            assert_eq!(buffers(), retained, "all retained descriptions hit");
+        }
+        assert!(feed_subobject(&mut state, 8, default));
+        check(&state);
+        for (coverage, independent) in [(1, 0), (1, 1), (-1, 1), (0, 1), (1, 0)] {
+            let mut blend = default;
+            blend.AlphaToCoverageEnable.0 = coverage;
+            blend.IndependentBlendEnable.0 = independent;
+            assert!(feed_subobject(&mut state, 8, blend));
+            check(&state);
+        }
     }
 
     #[test]

@@ -425,7 +425,7 @@ fn enlarge_render_pools(c: &larp_game::hooks::Capacities, base: usize) -> bool {
 /// at title+0x247AF2D).
 ///
 /// Each set has two RGBA8 buffers in 128x128 tiles of 64 KiB. The title
-/// uses a 4K UI plane below 4K and none at 4K. With VI-Ultrawide applied
+/// normally uses a 4K UI plane below 4K and none at 4K. With VI-Ultrawide applied
 /// the UI can have its own scale, and the leftover check is disabled.
 fn backbuffer_budget(
     c: &larp_game::hooks::Capacities,
@@ -434,20 +434,85 @@ fn backbuffer_budget(
     target: Option<crate::mods::UltrawideTarget>,
 ) {
     let sites = c.backbuffer_budget;
+    // Settings have loaded. Freeze the request for the title's one allocation,
+    // even if frame generation is switched off or on again later.
+    let fg = larp_gpu::dlssfg::reserve_ui_at_startup();
+    let patch = move |(w, h): (u32, u32), ui: Option<(u32, u32)>| {
+        if fg && (w, h) == (3840, 2160) && ui.is_none() && patch_4k_ui_pair(&sites, base) {
+            return (true, true);
+        }
+        // A hosted override already budgets its own UI size. A declined
+        // optional reservation falls through to the ordinary one-pair budget.
+        let ready = patch_backbuffer_budget(&sites, base, w, h, ui);
+        (ready, ready && fg && ui.is_some())
+    };
     let early = budget_now(larp_hle::settings::output_size(), target.is_some())
-        .map(|(w, h)| ((w, h), patch_backbuffer_budget(&sites, base, w, h, None)));
+        .map(|size| (size, patch(size, None)));
     // The first settings apply settles any pending resolution. Patch each
     // site once and only certify the actual output for Series S DLAA.
     larp_hle::settings::on_output(move |w, h| {
         let ((w, h), ui) = backbuffer_target((w, h), target, larp_ultrawide::settle);
-        let ready = match early {
-            Some((size, patched)) => patched && size == (w, h),
-            None => patch_backbuffer_budget(&sites, base, w, h, ui),
+        let (ready, fg_ui) = match early {
+            Some((size, result)) if size == (w, h) => result,
+            Some(_) => (false, false),
+            None => patch((w, h), ui),
         };
         if enlarged && ready {
             larp_hle::dlss::render_pools_ready(w, h);
         }
+        let hud = larp_ultrawide::scaled_ui_applied();
+        let separate = fg_ui || scaled_ui_ready((w, h), ui, ready, hud);
+        if let Some((ui_width, ui_height)) = ui {
+            tracing::info!(
+                width = w, height = h, ui_width, ui_height, hud, budget = ready,
+                separate_if_saved_4k = separate,
+                "ultrawide: resolved output and UI targets"
+            );
+        }
+        separate
     });
+}
+
+// The title also asserts on *unused* space. A partial write of the larger
+// budget followed by disabling the plane would leave one preset unusable.
+// Validate and replace the two adjacent instructions as one patch.
+fn paired_4k_budget(sites: &[(usize, u8, u32); 2]) -> Option<(usize, [u8; 10], [u8; 10])> {
+    let [(at, first, s), (next, second, x)] = *sites;
+    if at.checked_add(5)? != next {
+        return None;
+    }
+    let size = backbuffer_budget_for(3840, 2160, Some((3840, 2160)))?;
+    let code = |a: u32, b: u32| {
+        let mut bytes = [0; 10];
+        bytes[0] = first;
+        bytes[1..5].copy_from_slice(&a.to_le_bytes());
+        bytes[5] = second;
+        bytes[6..10].copy_from_slice(&b.to_le_bytes());
+        bytes
+    };
+    Some((at, code(s, x), code(size, size)))
+}
+
+fn patch_4k_ui_pair(sites: &[(usize, u8, u32); 2], base: usize) -> bool {
+    let Some((at, stock, replacement)) = paired_4k_budget(sites) else { return false };
+    // SAFETY: the matching image's two whole instructions are adjacent and
+    // checked together before the title executes either. On error neither changes.
+    match unsafe { larp_loader::patch(base + at, &stock, &replacement) } {
+        Ok(()) => {
+            tracing::info!("hook: reserved both 4K buffer pairs for DLSS-G on both presets");
+            true
+        }
+        Err(e) => {
+            tracing::warn!("hook: no separate 4K plane for DLSS-G: {e}");
+            false
+        }
+    }
+}
+
+// Only the hosted path supplies a UI size, and only after the resolution
+// patches settled. An unpatched 4K run has room for the output pair alone.
+fn scaled_ui_ready(output: (u32, u32), ui: Option<(u32, u32)>, budget: bool, hud: bool) -> bool {
+    budget && hud && ui.is_some_and(|size| size != output)
 }
 
 /// Even a listed mode can be superseded by the Ultrawide toggle.
@@ -3030,6 +3095,20 @@ mod backbuffer_budget_tests {
     }
 
     #[test]
+    fn optional_4k_ui_budget_is_one_checked_pair_of_instructions() {
+        let mut sites = [(123, 0xb8, 82 << 20), (128, 0xb9, 64 << 20)];
+        let (at, stock, replacement) = super::paired_4k_budget(&sites).unwrap();
+        assert_eq!(at, 123);
+        assert_eq!(stock, [0xb8, 0, 0, 0x20, 5, 0xb9, 0, 0, 0, 4]);
+        assert_eq!(replacement, [0xb8, 0, 0, 0, 8, 0xb9, 0, 0, 0, 8]);
+        // Two pairs of 30 x 17 tiles leave 512 KiB, below the 2 MiB limit.
+        let bytes = u32::from_le_bytes(replacement[1..5].try_into().unwrap());
+        assert_eq!(bytes - 4 * 30 * 17 * 65536, 512 << 10);
+        sites[1].0 += 1;
+        assert!(super::paired_4k_budget(&sites).is_none());
+    }
+
+    #[test]
     fn budgets_at_16_10_hold_the_larger_ui_plane() {
         // The output's two buffers and the UI plane's two at 3840x2400, or
         // 3878x2424 (31x19 tiles) with the native-scale pause map adjustment.
@@ -3045,6 +3124,21 @@ mod backbuffer_budget_tests {
         assert_eq!(backbuffer_target(title, pending, || true), ((3440, 1440), Some((6450, 2700))));
         assert_eq!(backbuffer_target(title, pending, || false), (title, None));
         assert_eq!(backbuffer_target(title, None, || panic!("no patcher")), (title, None));
+    }
+
+    #[test]
+    fn a_saved_4k_mode_needs_a_confirmed_ultrawide_ui_budget() {
+        let saved = (3840, 2160);
+        let target = UltrawideTarget { output: (3440, 1440), ui: (5160, 2160), hosted: true };
+        let (output, ui) = backbuffer_target(saved, Some(target), || true);
+        assert_eq!(backbuffer_budget_for(output.0, output.1, ui), Some(128 << 20));
+        assert!(super::scaled_ui_ready(output, ui, true, true));
+        assert!(!super::scaled_ui_ready(output, ui, false, true));
+        assert!(!super::scaled_ui_ready(output, ui, true, false));
+        assert!(!super::scaled_ui_ready(output, Some(output), true, true));
+        let (output, ui) = backbuffer_target(saved, Some(target), || false);
+        assert_eq!(backbuffer_budget_for(output.0, output.1, ui), Some(64 << 20));
+        assert!(!super::scaled_ui_ready(output, ui, true, true));
     }
 
     #[test]

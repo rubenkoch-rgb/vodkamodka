@@ -11,6 +11,8 @@ import { open } from '@tauri-apps/plugin-dialog'
 import {
   advancedEngineFields,
   allowsNative,
+  lowVramDlaa,
+  outputSize,
   renderDimensions,
   advancedGroup,
   advancedGroups,
@@ -190,6 +192,7 @@ let tokensOpen = false
 let colorSaveTimer: number | undefined
 const copyFeedback = new WeakMap<HTMLButtonElement, { html: string; timer: number }>()
 let bindingsState: Bindings | undefined
+let savedBindings: Bindings | undefined
 let bindingsPath = ''
 let bindingsExists = false
 let bindingsLoading = false
@@ -204,7 +207,9 @@ let lookKeysOpen = false
 
 let telemetry: LiveTelemetry = { startedAt: null, fps: null, frameMs: null }
 let shaderStats = new ShaderStats()
-let shaderResult: { interrupted: boolean } | undefined
+type ShaderPreparation = Pick<LaunchOptions, 'anisotropy' | 'waterResolve' | 'prepareMode'> & { paths: Paths }
+let shaderRun: { input: ShaderPreparation; result?: { stats: ShaderStats; interrupted: boolean } } | undefined
+let playAfterShaders: (ShaderPreparation & { enabled: boolean }) | undefined
 
 /* ============================================================================
  * Utilities
@@ -407,6 +412,7 @@ function dlssFgStackState(): {
 
 /** Contextual dimming rules inspired by Downhill Revived (`when` + `offHint`). */
 function getFieldDimState(key: string): { disabled: boolean; offHint?: string } {
+  if (key === 'mipBias' && config.launch.autoMipBias) return { disabled: true }
   if (config.launch.dsInput === 'sdl' && ['dsTriggers', 'dsTriggerStrength', 'dsLightbar'].includes(key)) {
     return { disabled: true }
   }
@@ -438,6 +444,11 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   if (key === 'frame_generator') {
     if (fgOff) return { disabled: true, offHint: t('Turn on Frame Generation above to choose DLSS, FSR, or XeSS.') }
   }
+  if (key === 'frameGenerationUi') {
+    const fourK = outputSize(config.launch.console, config.launch.resolution) === '3840x2160'
+    const dlss = gen === 'dlss' || (gen === 'default' && !fourK)
+    return { disabled: !isNvidiaGpu() || fgOff || up === 'off' || !dlss }
+  }
   if (key === 'useMfgUnlocker') {
     if (fgOff) return { disabled: true, offHint: t('Turn on Frame Generation above to use MFG-Unlocker.') }
     if (gen === 'fsr' || gen === 'xess') return { disabled: true, offHint: t('Only used with DLSS Frame Generation.') }
@@ -459,19 +470,29 @@ function setNotice(text?: unknown, error = false, actions?: NoticeAction[]): voi
   if (recovery) el('notice')?.scrollIntoView({ block: 'nearest' })
 }
 
-function refineFailureNotice({ message: raw, startupError }: ProcessStatus): { text: string; actions: NoticeAction[] } {
+function refineFailureNotice({ message: raw, startupError, gpuDeviceReason }: ProcessStatus): { text: string; actions: NoticeAction[] } {
   // Keep native crash details in the console. Only the current child's diagnosis
   // can offer a startup action, never an HRESULT quoted in another message.
   const logs = { label: 'Open Logs Folder', action: 'open-logs' }
+  // Only the native diagnosis has the matching game image and this run's
+  // Ultrawide patch state. Avoid unrelated setup fixes for these breakpoints.
+  if (raw.startsWith('Game breakpoint at +0x56a2afd (0x80000003).')) {
+    return { text: raw, actions: [{ label: 'Open Graphics Settings', action: 'notice-open-graphics', primary: true }, logs] }
+  }
+  if (raw.startsWith('Game breakpoint at +0x19f4f58 (0x80000003).')) {
+    return { text: raw, actions: [logs] }
+  }
   if (startupError === 'agility') {
     return {
       text: 'Direct3D 12 failed to start (0x887E0003). Check the Agility SDK and install or repair it if needed.',
       actions: [{ label: 'Open Runtimes', action: 'notice-open-runtimes', primary: true }, logs],
     }
   }
-  if (startupError === 'gameBuild') {
+  if (startupError === 'gameBuild' || startupError === 'gameImage') {
     return {
-      text: 'Unsupported game build. Choose a folder with an unmodified game_scarlett_master.exe from a supported build.',
+      text: startupError === 'gameImage'
+        ? 'Windows could not load the game image (error 998). Check that the selected folder contains the original game_scarlett_master.exe.'
+        : 'Unsupported game build. Choose a folder with an unmodified game_scarlett_master.exe from a supported build.',
       actions: [{ label: 'Choose Folder', action: 'notice-pick-game', primary: true }, logs],
     }
   }
@@ -485,6 +506,16 @@ function refineFailureNotice({ message: raw, startupError }: ProcessStatus): { t
   }
   const missingFixes = setupChecks.filter(isBulkSetupFix)
   const warnings = setupChecks.filter(c => (c.status === 'bad' || c.status === 'warn') && !c.fix)
+
+  const reason = gpuCode?.toUpperCase() === '887A0005' && gpuDeviceReason
+    ? ' · ' + t('Direct3D reported {0}.', gpuDeviceReason)
+    : ''
+  if (raw.startsWith('GPU failure (0x887A0005). GPU crash details were off.')) {
+    const actions: NoticeAction[] = [{ label: 'GPU crash details', action: 'notice-open-gpu-diagnostics', primary: true }]
+    if (missingFixes.length) actions.push({ label: 'Open PC Setup', action: 'notice-open-setup' })
+    const text = reason ? backendText(raw) + reason : raw
+    return { text, actions: [...actions, logs] }
+  }
 
   const actions: NoticeAction[] = []
   if (missingFixes.length > 0) {
@@ -522,7 +553,7 @@ function refineFailureNotice({ message: raw, startupError }: ProcessStatus): { t
     if (missingFixes.length > 0) {
       const names = missingFixes.map(c => t(c.title)).join(', ')
       return {
-        text: t('{0}. Review these items in PC Setup and try again: {1}.', prefix, names),
+        text: t('{0}. Review these items in PC Setup and try again: {1}.', prefix, names) + reason,
         actions: [...actions, { label: t('Open Logs Folder'), action: 'open-logs' }],
       }
     }
@@ -547,7 +578,7 @@ function refineFailureNotice({ message: raw, startupError }: ProcessStatus): { t
 
     const nextStep = tips.length > 0 ? t('To reduce GPU memory pressure: {0}.', tips.join('; ')) : ''
     return {
-      text: t('{0}. {1} If this continues, share your logs.', prefix, nextStep),
+      text: t('{0}. {1} If this continues, share your logs.', prefix, nextStep) + reason,
       actions: [
         { label: t('Open Graphics Settings'), action: 'notice-open-graphics', primary: true },
         { label: t('Open Logs Folder'), action: 'open-logs' },
@@ -590,6 +621,12 @@ function flashSaved(label: string): void {
 function updateSyncPill(): void {
   const pill = el('settings-sync-pill')
   if (!pill) return
+  if (settingsTab === 'keybinds' && bindingsError) {
+    pill.classList.remove('is-busy', 'is-flash')
+    pill.innerHTML = `<span class="dot warn"></span><span>${tx('Error')}</span>`
+    pill.title = backendText(bindingsError)
+    return
+  }
   if (savingCount > 0) {
     pill.classList.add('is-busy')
     pill.innerHTML = `<span class="dot live"></span><span>${tx('Saving…')}</span>`
@@ -604,9 +641,9 @@ function updateSyncPill(): void {
   pill.title = t('Changes save automatically')
 }
 
-function reportSaveFailure(error: unknown): void {
+function reportSaveFailure(error: unknown, actions?: NoticeAction[]): void {
   lastSaveFailure = { error }
-  setNotice(error, true)
+  setNotice(error, true, actions)
 }
 
 function saveConfig(flashLabel?: string, cacheDir?: string): Promise<void> {
@@ -676,7 +713,9 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   pendingSettingWrites[key] = nextValue
 
   // Clamp 3x/4x down to 2x when switching to a generator that caps this GPU at 2x.
-  if (key === 'frame_generator' && (nextValue === 'fsr' || (nextValue === 'xess' && !isIntelGpu()))) {
+  // Auto is FSR on a card known not to be NVIDIA. A card not identified yet keeps what is saved.
+  const autoIsFsr = nextValue === 'default' && ['amd', 'intel'].includes(vendor(hardware))
+  if (key === 'frame_generator' && (nextValue === 'fsr' || (nextValue === 'xess' && !isIntelGpu()) || autoIsFsr)) {
     const fg = settingValue('frame_generation')
     if (fg === '3x' || fg === '4x') {
       values.frame_generation = '2x'
@@ -685,7 +724,10 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   }
 
   const readable = label ?? definitions.get(key)?.label ?? key
-  const valLabel = key === 'upscaler' && nextValue === 'off' ? t('Game Default (TAAU)')
+  // Name the option as its own control labels it: "default" is Off, Borderless or Full for some settings.
+  const option = segmentedTitleControls[key]?.find(opt => opt.matches?.includes(nextValue) ?? opt.value === nextValue)
+  const valLabel = option ? t(option.label)
+    : titleSwitchOff[key] === nextValue ? t('Off')
     : nextValue === 'default' ? t('Auto') : formatChoiceLabel(nextValue)
   const flashMsg = `${t(readable)}: ${t(valLabel)}`
 
@@ -713,10 +755,7 @@ function scheduleColorSave(): void {
 
 function resetLiveMetrics(kind: ProcessKind): void {
   telemetry = { startedAt: Date.now(), fps: null, frameMs: null }
-  if (kind === 'shaders') {
-    shaderStats = new ShaderStats()
-    shaderResult = undefined
-  }
+  if (kind === 'shaders') shaderStats = new ShaderStats()
 }
 
 function ingestLogMetrics(line: LogLine): void {
@@ -725,8 +764,7 @@ function ingestLogMetrics(line: LogLine): void {
     updateHeroLiveReadout()
     updateTopbarLiveChip()
   }
-  if (process?.kind === 'shaders' && shaderStats.ingest(text)) updateShaderDrawer()
-
+  if (process?.active && process.kind === 'shaders' && shaderStats.ingest(text)) updateShaderDrawer()
 }
 
 /* ============================================================================
@@ -1014,6 +1052,12 @@ function nativeAvailable(): boolean {
   return allowsNative(config.launch.console, config.launch.resolution, settingValue('upscaler'), isNvidiaGpu())
 }
 
+function dlaaMemoryHint(): string | undefined {
+  if (lowVramDlaa(hardware?.vramBytes, isNvidiaGpu(), settingValue('upscaler'), displayChoice('upscaler_mode'))) {
+    return 'DLAA can increase video memory pressure on this GPU. Try Quality if the game stutters.'
+  }
+}
+
 // Keep a saved Native preference when changing profile or resolution. Display
 // the effective fallback without silently overwriting the player's INI.
 function displayChoice(key: string): string {
@@ -1076,11 +1120,13 @@ function updateHeroLiveReadout(): void {
 }
 
 function updateShaderDrawer(): void {
+  if (shaderRun && !matchesShaderRun(shaderRun.input)) shaderRun = undefined
   const result = el('shader-result')
   const summary = el('shader-result-text')
   if (result && summary) {
-    result.hidden = !shaderResult || !!process?.active
-    if (shaderResult) summary.textContent = shaderStats.summary(shaderResult.interrupted, t, getLanguage())
+    const last = process?.active ? undefined : shaderRun?.result
+    result.hidden = !last
+    summary.textContent = last ? last.stats.summary(last.interrupted, t, getLanguage()) : ''
   }
   const drawer = el('shader-drawer')
   if (!drawer) return
@@ -1115,6 +1161,12 @@ function updateShaderDrawer(): void {
     }
   }
   if (cancelBtn) cancelBtn.disabled = stopping
+  const autoPlay = el<HTMLInputElement>('after-shaders-play')
+  if (autoPlay) {
+    if (playAfterShaders && !matchesPreparation(playAfterShaders)) playAfterShaders = undefined
+    autoPlay.checked = !!playAfterShaders?.enabled
+    autoPlay.disabled = starting || stopping || !ready || !playAfterShaders
+  }
 
   if (pctEl) pctEl.textContent = pct != null ? `${pct}%` : '…'
   if (track && fill) {
@@ -1189,7 +1241,7 @@ function renderFirstRunSetup(): string {
 }
 
 function renderMfgBannerOnPlay(): string {
-  if (!isNvidiaGpu()) return ''
+  if (!isNvidiaGpu() || settingValue('upscaler') === 'off') return ''
   const stack = dlssFgStackState()
   const fgVal = settingValue('frame_generation')
   const fgActive = fgVal !== 'default' && fgVal !== 'off'
@@ -1246,6 +1298,7 @@ function renderMfgBannerOnPlay(): string {
 function renderXessBannerOnPlay(): string {
   if (!runtimesChecked) return ''
   const up = settingValue('upscaler')
+  if (up === 'off') return ''
   const fg = settingValue('frame_generation')
   const fgActive = fg !== 'default' && fg !== 'off'
   const gen = settingValue('frame_generator')
@@ -1270,6 +1323,21 @@ function renderXessBannerOnPlay(): string {
         </button>
       </div>
     </div>`
+}
+
+// The game's TAAU path never submits depth and motion vectors to the
+// frame generator (#1175). Keep the selected multiplier for later use.
+function frameGenerationHint(): string {
+  const fg = settingValue('frame_generation')
+  if (fg !== 'default' && fg !== 'off') {
+    if (settingValue('upscaler') === 'off') {
+      return t('Frame generation is inactive with TAAU. Choose DLSS, FSR or XeSS as the upscaler.')
+    }
+    const gen = settingValue('frame_generator')
+    if (gen === 'xess' && !isIntelGpu()) return t('Intel XeSS runs at 2× on NVIDIA/AMD (3×/4× require Intel Arc).')
+    if (gen === 'fsr') return t('AMD FSR inserts 1 generated frame (2×) on any GPU.')
+  }
+  return t('Adds extra frames for smoother motion.')
 }
 
 function renderQuickGraphicsInner(): string {
@@ -1302,23 +1370,19 @@ function renderQuickGraphicsInner(): string {
         t('Upscaler'),
         displayChoice('upscaler_mode') !== settingValue('upscaler_mode') && up !== 'off'
           ? t('DLAA is unavailable with these settings. Using Quality.')
-          : t('Boosts FPS by rendering fewer pixels.'),
+          : t(dlaaMemoryHint() ?? 'Boosts FPS by rendering fewer pixels.'),
         renderSegmentedHtml('setting', 'upscaler', up, segmentedTitleControls.upscaler) +
           renderUpscalerModeSelectHtml('quick-upscaler-mode', up === 'off'),
       )}
       ${row(
         t('Frame generation'),
-        !fgOff && gen === 'xess' && !isIntelGpu()
-          ? t('Intel XeSS runs at 2× on NVIDIA/AMD (3×/4× require Intel Arc).')
-          : !fgOff && gen === 'fsr'
-            ? t('AMD FSR inserts 1 generated frame (2×) on any GPU.')
-            : t('Adds extra frames for smoother motion.'),
+        frameGenerationHint(),
         renderSegmentedHtml('setting', 'frame_generation', fg, frameGenerationOptions()) +
           renderSegmentedHtml('setting', 'frame_generator', gen, segmentedTitleControls.frame_generator, fgOff),
       )}
       ${row(
         t('FPS cap'),
-        t('Highest frame rate the game runs at.'),
+        t(friendlyDescriptions.frame_rate),
         renderSegmentedHtml('setting', 'frame_rate', settingValue('frame_rate'), segmentedTitleControls.frame_rate),
       )}
     </div>
@@ -1416,6 +1480,10 @@ function renderPlay(): string {
             <div class="shader-counter"><dt>${tx('Pipelines')}</dt><dd id="shader-c-pipelines">—</dd></div>
             <div class="shader-counter"><dt>${tx('Elapsed')}</dt><dd id="shader-c-elapsed">00:00</dd></div>
           </dl>
+          <label class="shader-autoplay">
+            ${renderSwitch('after-shaders', 'play', 'Start the game when shader preparation finishes', !!playAfterShaders?.enabled, !playAfterShaders)}
+            ${tx('Start the game when shader preparation finishes')}
+          </label>
         </div>
 
       <section class="quick-card" aria-label="${tx('Quick graphics settings')}">
@@ -1442,10 +1510,12 @@ function renderTitleSettingRow(def: Definition): string {
   const modified = isRes ? isLaunchModified('resolution') : isTitleModified(def.key)
   const dim = getFieldDimState(def.key)
   const id = 'setting-' + def.key
-  const desc = dim.disabled && dim.offHint ? dim.offHint
+  const desc = def.key === 'frame_generation' ? frameGenerationHint()
+    : dim.disabled && dim.offHint ? dim.offHint
     : def.key === 'upscaler_mode' && isSeriesS() && !nativeAvailable()
       ? 'Series S DLAA requires DLSS and a resolution up to 2560×1440.'
-      : friendlyDescriptions[def.key] ?? def.description
+      : (def.key === 'upscaler_mode' && !dim.disabled ? dlaaMemoryHint() : undefined)
+        ?? friendlyDescriptions[def.key] ?? def.description
 
   let controlHtml = ''
   let cellClass = 'setting-control-cell'
@@ -1719,7 +1789,7 @@ function renderUpscalingCallout(): string {
 }
 
 function renderDlssRuntimeCallouts(): string {
-  if (!runtimesChecked) return ''
+  if (!runtimesChecked || settingValue('upscaler') === 'off') return ''
   const dlssAvailable = !getFieldDimState('dlssInt8').disabled
   const fg = settingValue('frame_generation')
   const fgActive = fg !== 'default' && fg !== 'off'
@@ -1874,7 +1944,8 @@ function mouseButtonToToken(button: number): string | null {
 }
 
 function applyBindings(payload: BindingsPayload): void {
-  bindingsState = payload.bindings
+  savedBindings = payload.bindings
+  bindingsState = structuredClone(savedBindings)
   bindingsPath = payload.path
   bindingsExists = payload.exists
   bindingsError = undefined
@@ -1891,6 +1962,7 @@ async function refreshBindings(notify = false): Promise<void> {
     const payload = await invoke<BindingsPayload>('load_bindings', {
       bindingsPath: config.paths.bindings,
       gameDir: config.paths.gameDir,
+      dataDir: config.paths.dataDir,
     })
     if (revision !== bindingsRevision) return
     applyBindings(payload)
@@ -1914,7 +1986,7 @@ function persistBindings(label = t('Saved'), reset = false): Promise<void> {
   bindingsSaveTimer = undefined
   if (!bindingsState && !reset) return bindingsQueue
   const revision = ++bindingsRevision
-  const paths = { bindingsPath: config.paths.bindings, gameDir: config.paths.gameDir }
+  const paths = { bindingsPath: config.paths.bindings, gameDir: config.paths.gameDir, dataDir: config.paths.dataDir }
   const snapshot = reset ? undefined : structuredClone(bindingsState)
   bindingsLoading = reset
   if (reset) {
@@ -1927,8 +1999,13 @@ function persistBindings(label = t('Saved'), reset = false): Promise<void> {
   bindingsQueue = bindingsQueue.then(async () => {
     const payload = reset
       ? await invoke<BindingsPayload>('reset_bindings', paths)
-      : await invoke<BindingsPayload>('save_bindings', { ...paths, bindings: snapshot })
-    if (revision !== bindingsRevision) return
+      : await invoke<BindingsPayload>('save_bindings', { ...paths, bindings: snapshot, expected: savedBindings })
+    // Queued edits compare against the preceding successful write even if
+    // the screen already holds a newer edit.
+    if (revision !== bindingsRevision) {
+      savedBindings = payload.bindings
+      return
+    }
     applyBindings(payload)
     if (!config.paths.bindings && payload.path) {
       config.paths.bindings = payload.path
@@ -1938,7 +2015,7 @@ function persistBindings(label = t('Saved'), reset = false): Promise<void> {
   }).catch(error => {
     if (revision !== bindingsRevision) return
     bindingsError = error instanceof Error ? error.message : String(error)
-    reportSaveFailure(error)
+    reportSaveFailure(error, [{ label: 'Reload', action: 'reload-bindings', primary: true }])
   }).finally(() => {
     savingCount = Math.max(0, savingCount - 1)
     updateSyncPill()
@@ -2247,6 +2324,9 @@ function renderKeybindsTab(): string {
         ${renderBindingSwitch('nativeActions', 'Native PC Actions',
           'Use the game’s keyboard controls for driving and other actions.')}
 
+        ${renderBindingSwitch('autoPadLayout', 'Automatic controller layout',
+          'Match on-foot keyboard controls to the in-game controller layout. Turn off to use your button bindings directly.')}
+
         ${renderBindingSwitch('wheelWeaponSwitch', 'Scroll-Wheel Weapon Switch',
           'Scroll wheel cycles weapons on foot and items inside the Weapon Wheel (Map zoom and Menus unaffected).')}
 
@@ -2295,6 +2375,7 @@ function replaceContent(host: HTMLElement, html: string): void {
 function drawSettingsTabContent(): void {
   const host = el('settings-content')
   if (!host) return
+  updateSyncPill()
 
   // Update underline tabs active state
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-settings-tab]')) {
@@ -3113,6 +3194,8 @@ async function refreshSettings(report = false): Promise<void> {
 
 function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Promise<boolean> {
   if (updateInstalling) return Promise.resolve(false)
+  // Don't automatically launch a different executable or game folder.
+  playAfterShaders = undefined
   if (key !== 'cacheDir') return savePath(key, value)
   // The input's change event runs on blur, before Open receives its click.
   // Keep that edit's result even if validation finishes before the click.
@@ -3162,7 +3245,8 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
       syncInput(key === 'mfgUnlocker' ? config.launch.mfgUnlocker : config.paths[key])
       return false
     }
-    if (key === 'bindings' || key === 'gameDir') {
+    // Without a chosen file, the bindings file follows the game and data folders.
+    if (key === 'bindings' || key === 'gameDir' || key === 'dataDir') {
       bindingsRevision++
       bindingsState = undefined
       bindingsLoading = false
@@ -3202,7 +3286,7 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
         setNotice(t('Data folder changed. Existing saves in "{0}" were not moved — use PC Setup → Import Saves if you want to copy them here.', previous))
       }
     }
-    if (key === 'bindings' || key === 'gameDir') await refreshBindings()
+    if (key === 'bindings' || key === 'gameDir' || key === 'dataDir') await refreshBindings()
     if (key === 'larpExe') {
       packages = []
       runtimesChecked = false
@@ -3239,10 +3323,28 @@ async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<void> {
   if (revision === updateRevision && typeof chosen === 'string') await changePath(key, chosen)
 }
 
-async function launchProcess(kind: ProcessKind): Promise<void> {
+function matchesPreparation(prepared: ShaderPreparation): boolean {
+  return prepared.anisotropy === config.launch.anisotropy && prepared.waterResolve === config.launch.waterResolve &&
+    Object.entries(prepared.paths).every(([key, path]) => config.paths[key as keyof Paths] === path)
+}
+
+// Only inputs that affect the prepared output belong here. Autoplay also
+// checks play-only paths. A writable cache path does not prove a cache hit.
+function matchesShaderRun(input: ShaderPreparation): boolean {
+  const { paths, launch } = config
+  return pathsReady('shaders', pathStates) && (!paths.shaderReplace || pathStates.shaderReplace.state === 'ok') &&
+    (!cacheEdit || cacheEdit.value.trim() === paths.cacheDir) &&
+    input.paths.gameDir === paths.gameDir && input.paths.larpExe === paths.larpExe &&
+    input.paths.cacheDir === paths.cacheDir && input.paths.shaderReplace === paths.shaderReplace &&
+    input.prepareMode === launch.prepareMode && input.anisotropy === launch.anisotropy && input.waterResolve === launch.waterResolve
+}
+
+async function launchProcess(kind: ProcessKind, prepared?: ShaderPreparation): Promise<void> {
   if (isBusyProcess() || runtimeBusy || modsBusy || updateInstalling) return
+  if (prepared && !matchesPreparation(prepared)) return
   if (!pathsReady(kind, pathStates)) return
   starting = true
+  if (kind === 'shaders') shaderRun = undefined
   resetLiveMetrics(kind)
   updateChrome()
   setNotice()
@@ -3260,9 +3362,23 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
     }
     await flushPendingWrites()
     if (needsCache && edit !== cacheEdit) return
+    // A folder selection can finish while the automatic launch waits for saves.
+    if (prepared && !matchesPreparation(prepared)) return
     if (revision !== updateRevision || updateInstalling || !pathsReady(kind, pathStates)) return
+    // Bind the switch to the exact paths sent to Prepare. Changing a path
+    // disarms it until another preparation starts, even after a tab change.
+    if (kind === 'shaders') {
+      const { anisotropy, waterResolve, prepareMode } = config.launch
+      const input = { paths: { ...config.paths }, anisotropy, waterResolve, prepareMode }
+      shaderRun = { input }
+      playAfterShaders = { ...input, enabled: false }
+    }
     await invoke<void>('start_process', { config, kind, changes: {} })
   } catch (error) {
+    if (kind === 'shaders') {
+      playAfterShaders = undefined
+      shaderRun = undefined
+    }
     telemetry.startedAt = null
     setNotice(error, true)
   } finally {
@@ -3273,6 +3389,7 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
 
 async function stopProcess(): Promise<void> {
   if (stopping || !process?.active) return
+  playAfterShaders = undefined
   stopping = true
   updateChrome()
   try {
@@ -3447,6 +3564,7 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
 }
 
 function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: keyof LaunchOptions): void {
+  if (key === 'mipBias' && config.launch.autoMipBias) return
   if (!target.reportValidity()) return
   const field = launchFields.find(f => f.key === key)
   let value: string | boolean | number | null = target.value
@@ -3646,6 +3764,7 @@ async function applySetupFix(id: string): Promise<boolean> {
     } else if (id === 'driver') {
       await invoke<void>('open_link', { name: 'nvidia-driver' })
     } else {
+      if (id === 'shaders') shaderRun = undefined
       setupResults[id] = await invoke<string>('pc_fix', { config, id })
     }
     return true
@@ -3836,7 +3955,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       await changeMods(() => chooseModFolder(name === 'mods-clear'))
       break
     case 'dismiss-shader-result':
-      shaderResult = undefined
+      shaderRun = undefined
       updateShaderDrawer()
       break
     case 'dismiss-notice':
@@ -3865,6 +3984,21 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       else selectTab('Settings')
       el('category-graphics')?.focus()
       break
+    case 'notice-open-gpu-diagnostics': {
+      // The switch can be hidden by a previous Advanced search. Selecting
+      // it here leaves the performance trade-off to the player.
+      capturingBind = null
+      search = ''
+      const filter = el<HTMLInputElement>('setting-search')
+      if (filter) filter.value = ''
+      settingsTab = 'advanced'
+      if (tab === 'Settings') drawSettingsTabContent()
+      else selectTab('Settings')
+      const option = el('option-gpuCrashDiagnostics')
+      option?.focus({ preventScroll: true })
+      option?.closest('.setting-row')?.scrollIntoView({ block: 'center' })
+      break
+    }
     case 'hero-play':
     case 'topbar-launch':
       if (process?.active) await stopProcess()
@@ -3986,7 +4120,16 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
         if (cacheEdit || revision !== updateRevision || updateInstalling) return
       }
       if (triggerBtn?.isConnected === false) return
-      await invoke<void>('open_cache', { path: config.paths.cacheDir })
+      const path = config.paths.cacheDir
+      try {
+        await invoke<void>('open_cache', { path })
+      } catch (error) {
+        if (shaderRun?.input.paths.cacheDir === path) {
+          shaderRun = undefined
+          updateChrome()
+        }
+        throw error
+      }
       break
     }
     case 'open-logs':
@@ -4426,6 +4569,10 @@ function wireEvents(): void {
       void changeMods(() => setMod(action, checked))
     } else if (target.dataset.autoscroll && target instanceof HTMLInputElement) {
       setAutoScroll(target.checked)
+    } else if (target.dataset.afterShaders && target instanceof HTMLInputElement) {
+      if (playAfterShaders && process?.active && process.kind === 'shaders') {
+        playAfterShaders.enabled = target.checked && !target.disabled
+      }
     } else if (target.dataset.launcherLanguage) {
       void changeLanguage(target.value).catch(error => setNotice(error, true))
     } else if (target.dataset.path) {
@@ -4449,6 +4596,7 @@ function wireEvents(): void {
         | 'menuMouse'
         | 'keyboardDriving'
         | 'nativeActions'
+        | 'autoPadLayout'
         | 'wheelWeaponSwitch'
       bindingsState[key] = (target as HTMLInputElement).checked
       void persistBindings(t('Saved'))
@@ -4490,6 +4638,7 @@ function wireEvents(): void {
 
     if (target.dataset.path === 'cacheDir') {
       // Invalidate older checks as soon as typing resumes, before the next blur.
+      playAfterShaders = undefined
       cacheEdit = { value: target.value }
     } else if (target.id === 'setting-search') {
       if (!search.trim()) untestedOpen = !!el<HTMLDetailsElement>('advanced-disclosure')?.open
@@ -4869,6 +5018,35 @@ async function changeLanguage(value: string): Promise<void> {
   void saveConfig().catch(() => { /* saveConfig already reports errors. */ })
 }
 
+function handleProcessStatus(payload: ProcessStatus): void {
+  const wasActive = !!process?.active
+  const wasPreparing = wasActive && process?.kind === 'shaders'
+  process = payload
+  if (tab === 'Mods' && wasActive !== process.active) renderPane()
+  if (process.active && !wasActive) resetLiveMetrics(process.kind)
+  if (!process.active) {
+    const interrupted = process.cancelled || process.failed
+    // A 100% progress update can precede cancellation or a failed exit.
+    const prepared = wasPreparing && process.kind === 'shaders' && playAfterShaders?.enabled
+      && !stopping && !interrupted && shaderStats.canAutoPlay ? playAfterShaders : undefined
+    playAfterShaders = undefined
+    stopping = false
+    if (wasPreparing && process.kind === 'shaders' && shaderRun) {
+      shaderRun.result = { stats: shaderStats, interrupted }
+    }
+    telemetry.startedAt = null
+    if (process.failed && process.message) {
+      const refined = refineFailureNotice(process)
+      setNotice(refined.text, true, refined.actions)
+    } else if (process.kind !== 'shaders' || interrupted) {
+      setNotice(process.message, process.failed)
+    }
+    if (process.kind === 'play') void refreshSettings()
+    if (prepared) void launchProcess('play', prepared)
+  }
+  updateChrome()
+}
+
 async function main(): Promise<void> {
   boot = await invoke<Bootstrap>('bootstrap')
   config = boot.config
@@ -4877,25 +5055,7 @@ async function main(): Promise<void> {
   definitions = new Map(boot.definitions.map(def => [def.key, def]))
 
   await Promise.all([
-    listen<ProcessStatus>('process-status', ({ payload }) => {
-      const wasActive = !!process?.active
-      process = payload
-      if (tab === 'Mods' && wasActive !== process.active) renderPane()
-      if (process.active && !wasActive) resetLiveMetrics(process.kind)
-      if (!process.active) {
-        stopping = false
-        if (process.kind === 'shaders') shaderResult = { interrupted: process.cancelled || process.failed }
-        telemetry.startedAt = null
-        if (process.failed && process.message) {
-          const refined = refineFailureNotice(process)
-          setNotice(refined.text, true, refined.actions)
-        } else {
-          setNotice(process.message, process.failed)
-        }
-        if (process.kind === 'play') void refreshSettings()
-      }
-      updateChrome()
-    }),
+    listen<ProcessStatus>('process-status', ({ payload }) => handleProcessStatus(payload)),
     listen<LogLine[]>('process-log', ({ payload }) => {
       const ts = formatTimestamp()
       const currentKind = process?.kind
