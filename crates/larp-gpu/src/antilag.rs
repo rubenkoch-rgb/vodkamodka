@@ -113,6 +113,9 @@ pub fn status() -> String {
     if crate::xefg::on() {
         return "Paused while XeSS frame generation uses Intel XeLL.".to_owned();
     }
+    if crate::dlssfg::running().is_some() && !with_fg() {
+        return "Paused while frame generation runs.".to_owned();
+    }
     if GIVEN.load(Relaxed) != wanted {
         return "Given to the driver at the title's next frame.".to_owned();
     }
@@ -189,7 +192,22 @@ fn wanted_now() -> u8 {
         }
         return 0;
     }
+    // And while the layer's own frame generation runs: with it, the driver's
+    // delay held every frame about 200 ms (5 fps) on RX 9070 cards
+    // (LARP_ANTILAG_WITH_FG=1 keeps both, for testing).
+    if wanted != 0 && crate::dlssfg::running().is_some() && !with_fg() {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!("Anti-Lag 2: paused while frame generation runs");
+        }
+        return 0;
+    }
     wanted
+}
+
+fn with_fg() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_ANTILAG_WITH_FG").is_some_and(|v| v == "1"))
 }
 
 #[cold]
