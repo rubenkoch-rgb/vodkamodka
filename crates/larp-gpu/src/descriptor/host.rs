@@ -1623,6 +1623,7 @@ impl HostHeap {
     }
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
+    #[allow(dead_code)]
     pub(crate) fn make_null(&self, index: u32) {
         self.make_null_was(index, 0, false);
     }

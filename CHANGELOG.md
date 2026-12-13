@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.7.0-amd (vodkamodka) - VODKA 0.7.0 with the AMD fixes of vodka-rdna up to v1.4.0
+
+Built on VODKA v0.7.0 unchanged, plus only the Radeon-specific work from
+[VGLALALA/vodka-rdna](https://github.com/VGLALALA/vodka-rdna) that v0.7.0 does not have yet:
+
+- Direct sunlight and rectangular shadow blocks on AMD: negated-branch fold and `R32_UINT` classifier
+  tile flags on AMD hosts by default (`LARP_CLASSIFIER_UINT=0` disables), in-place structure updates keep
+  `ALLOW_COMPACTION` on AMD (vodka-rdna 1.3.0, iceboerg00/larp-amd 5414ec2).
+- RX 7000 / RX 9000 `0x887A0006` GPU hangs: five device-removing pixel programs leave `kills_go_on`
+  on AMD, AMD `split_join` keeps joined descriptors per lane (vodka-rdna 1.3.3, larp-amd PR #419).
+- Freed view slots stay valid until in-flight GPU work ends (`slotfree`, larp-amd PR #209); repeated
+  branch tests behind "not found" joins folded on AMD (larp-amd PR #1026).
+- NaN/Inf-safe fast float math on RX 6000/7000 (`0x19`, no black shadow patches, keeps the speed);
+  full fast math stays on RX 9000; `LARP_AMD_FAST_FP=0/1` overrides (vodka-rdna 1.3.0-1.4.0).
+- Even frame starts on by default (`LARP_EVEN_PACING=0` disables), FSR frame generation fixes
+  (real back buffer size, cadence guard, camera-jump reset, interval-0 presents, late pacer),
+  three swap chain buffers by default (`LARP_SWAP_BUFFERS`), RT warm-up hold on AMD, shadow draws wait
+  for their pipeline (`LARP_SHADOW_WAIT`), DirectStorage retries on transient Windows read errors,
+  RADV/wave64 facial animation fix.
+
 ## 0.7.0 - Camera controls, background saves and experimental Radeon support
 
 ### Camera and launcher

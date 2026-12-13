@@ -13664,7 +13664,7 @@ mod thread_tests {
             "the skip goes straight out"
         );
         assert!(
-            matches!(m.blocks[body].term, Some(Term::Br(to)) if to == work),
+            matches!(m.blocks[body].term, Some(Term::Br(to)) if to == work || (to == exit && !m.blocks[body].body.is_empty())),
             "the second test is the first one's other outcome: {:?}",
             m.blocks[body].term
         );
