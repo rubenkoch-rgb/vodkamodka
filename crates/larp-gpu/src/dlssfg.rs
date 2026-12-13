@@ -972,6 +972,8 @@ struct Presenting {
     retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
     /// The pictures still to show of the title's last frame, with their times.
     waiting: VecDeque<(Instant, Shown)>,
+    /// Fence of the first generated image and start of this pair.
+    pace_anchor: Option<(u64, Instant)>,
     /// The title's last present, and the time between its presents.
     last: Option<Instant>,
     interval: Duration,
@@ -1009,6 +1011,7 @@ impl Presenting {
             refused: None,
             retiring: Vec::new(),
             waiting: VecDeque::new(),
+            pace_anchor: None,
             last: None,
             interval: Duration::from_micros(33_333),
             earlier: None,
@@ -1157,6 +1160,7 @@ impl Presenting {
     /// The title's next frame is here: of what still waits, the generated
     /// pictures are let go and the title's own picture is shown now.
     fn catch_up(&mut self, host: &Host) {
+        self.pace_anchor = None;
         let waiting = std::mem::take(&mut self.waiting);
         for (_, shown) in waiting {
             match shown {
@@ -1599,7 +1603,9 @@ pub(crate) fn present(
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
+    let before = p.sent;
     p.show(host, Shown::Generated(0));
+    p.pace_anchor = (each == 1 && p.sent > before && crate::frame::even_pacing()).then_some((p.sent, now));
     let step = p.interval / (each + 1);
     for k in 1..each {
         p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
@@ -2094,9 +2100,28 @@ pub(crate) fn before_resize() {
     let Some(p) = presenting.as_mut() else { return };
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
+    p.pace_anchor = None;
     p.anew = true;
     p.earlier = None;
     p.wait();
+}
+
+/// Adapted from Androtim/MiniXS v2.1.2 (pace_anchor_limit / pacer).
+/// CPU submission can precede the generated image by almost a whole
+/// frame. Delay the kept frame relative to GPU completion for FSR 2x.
+/// Never spin on a stalled device or wait across a resize.
+fn anchor_shift(interval: Duration, elapsed: Duration, complete: bool) -> Option<Duration> {
+    let limit = (interval * 3 / 4).min(Duration::from_millis(24));
+    (complete || elapsed >= limit).then_some(elapsed.min(limit))
+}
+
+#[test]
+fn gpu_anchor_is_bounded_and_tracks_completion() {
+    let d = Duration::from_millis;
+    assert_eq!(anchor_shift(d(20), d(6), false), None);
+    assert_eq!(anchor_shift(d(20), d(6), true), Some(d(6)));
+    assert_eq!(anchor_shift(d(20), d(18), false), Some(d(15)));
+    assert_eq!(anchor_shift(d(100), d(40), false), Some(d(24)));
 }
 
 /// The thread that shows the pictures that wait, each at its time.
@@ -2105,6 +2130,22 @@ fn pacer() {
     let Some(host) = crate::host::host() else { return };
     let mut presenting = held(&PRESENTING);
     loop {
+        if let Some(p) = presenting.as_mut()
+            && let Some((value, start)) = p.pace_anchor
+        {
+            // SAFETY: p owns the live D3D12 fence while PRESENTING is held.
+            let complete = unsafe { p.fence.GetCompletedValue() } >= value;
+            if let Some(delay) = anchor_shift(p.interval, start.elapsed(), complete) {
+                p.pace_anchor = None;
+                if let Some((at, Shown::Kept)) = p.waiting.front_mut() {
+                    *at += delay;
+                }
+            } else {
+                presenting = WAITING.wait_timeout(presenting, Duration::from_micros(500))
+                    .unwrap_or_else(|e| e.into_inner()).0;
+                continue;
+            }
+        }
         let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));
         presenting = match due {
             None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
