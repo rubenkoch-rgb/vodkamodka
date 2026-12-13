@@ -1,3 +1,8 @@
+# vodkamodka: tuned for a Ryzen 7 7800X3D (Zen 4: AVX2, AVX-512, BMI2). A build of this
+# fork runs only on Zen 4 or newer CPUs; remove this block for a generic x86-64-v3 build.
+[build]
+rustflags = ["-C", "target-cpu=znver4"]
+
 [env]
 # Tracy's client (`larp-tracy`, feature `tracy`) without call stacks: the
 # layer asks for none, and on Windows their set-up loads every module's
