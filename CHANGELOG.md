@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.7.1-amd (vodkamodka) - VODKA main after 0.7.0 + vodka-rdna 1.4.1-pre.1 (RT hang fixes, performance)
+
+From [skuza-oss/vodka](https://github.com/skuza-oss/vodka) main (13.12.2026):
+- `LARP_COPY_SLAB=0` turns owned-copy slab placement off (default on), branch-fold unit test, Navi 33 note.
+  vodkamodka keeps its own glass-prepass device list (RX 7000 is unaffected either way).
+
+From [VGLALALA/vodka-rdna](https://github.com/VGLALALA/vodka-rdna) v1.4.1-pre.1:
+- Random RT GPU page-fault hangs (`0x887A0006`): in-place TLAS slot swaps wait until the rebuilding list has
+  finished on the GPU; replaced or evicted structures stay held by the command list (#30, #84, #43, #42, #33).
+- First-frame AMD RT build hangs: a global UAV barrier before acceleration-structure builds without a
+  preparation pass, and after builds that use the title's scratch (AMD executes scoped barriers strictly, #84).
+- Warm-start frame-0 `STATUS_NO_MEMORY` crashes: a zero-commit low-4 GiB address guard is reserved at launch
+  and released when a 32-bit `XMemVirtualAlloc` needs it (#86, #75).
+- Task-graph join wake-up and adaptive wait polling (`LARP_JOIN_WAKE`, `LARP_WAIT_SPIN_US`), GPU_UPLOAD direct
+  fed heap on by default (#79).
+- DirectStorage: adaptive staging, at most 8 decompression workers on 12+ threads, sharded texture-event pool,
+  60 s arena retention (#80).
+
+Not taken: the 8-10 GB VRAM paging changes (not needed on a 24 GB card and conflicting with vodkamodka's
+memory code), the new controller presets and the launcher's environment-variable page (conflict with
+vodkamodka's launcher), and the opt-in DCC/HTILE layout change (`LARP_KEEP_SRV_LAYOUT`, opt-in only).
+
 ## 0.7.0-amd (vodkamodka) - VODKA 0.7.0 with the AMD fixes of vodka-rdna up to v1.4.0
 
 Built on VODKA v0.7.0 unchanged, plus only the Radeon-specific work from
