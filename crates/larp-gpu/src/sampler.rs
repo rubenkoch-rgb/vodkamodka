@@ -114,7 +114,7 @@ impl Fields {
             // Tequila 94e3ef8: leave LARP_MIP_BIAS to the shared host policy.
             MipLODBias: self.bias,
             MaxAnisotropy: if aniso {
-                raised(self.anisotropy.clamp(1, 16), true, anisotropy_floor())
+                self.anisotropy.clamp(1, 16)
             } else {
                 1
             },
@@ -219,65 +219,5 @@ mod tests {
                 assert_eq!(console(&words).MipLODBias.to_bits(), words[11]);
             }
         }
-    }
-}
-
-/// `LARP_ANISOTROPY=<2..16>`: samplers the title made anisotropic filter at
-/// this level at least (the console build asks for 2x to 8x): sharper ground
-/// and road textures at flat angles; other samplers stay as they are. Unset:
-/// 16 on an AMD host, the title's levels elsewhere; `0` or `off` keeps the
-/// title's levels. From SousaTrashBin/larp a46b0a1 (larp-winner b615502).
-pub(crate) fn anisotropy_floor() -> Option<u32> {
-    static FLOOR: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    *FLOOR.get_or_init(|| {
-        let text = std::env::var("LARP_ANISOTROPY").ok();
-        let floor = match text.as_deref() {
-            None => larp_shader::emit::host_is_amd().then_some(16),
-            text => parse_floor(text),
-        };
-        if let Some(n) = floor {
-            tracing::info!("samplers: anisotropic ones filter at {n}x at least (LARP_ANISOTROPY)");
-        }
-        floor
-    })
-}
-
-fn parse_floor(text: Option<&str>) -> Option<u32> {
-    let n: u32 = text?.trim().trim_end_matches(['x', 'X']).parse().ok()?;
-    (2..=16).contains(&n).then_some(n)
-}
-
-/// The level a sampler filters at on the host: the title's `level`, raised
-/// to `floor` when the sampler is anisotropic (its filter says so and its
-/// level is over 1).
-pub(crate) fn raised(level: u32, anisotropic: bool, floor: Option<u32>) -> u32 {
-    match floor {
-        Some(n) if anisotropic && level > 1 => level.max(n).min(16),
-        _ => level,
-    }
-}
-
-#[cfg(test)]
-mod anisotropy_tests {
-    use super::{parse_floor, raised};
-
-    #[test]
-    fn the_switch_reads_a_level_from_2_to_16() {
-        assert_eq!(parse_floor(None), None);
-        assert_eq!(parse_floor(Some("16")), Some(16));
-        assert_eq!(parse_floor(Some(" 8x ")), Some(8));
-        for bad in ["", "0", "1", "17", "on", "off", "-4"] {
-            assert_eq!(parse_floor(Some(bad)), None, "{bad}");
-        }
-    }
-
-    #[test]
-    fn only_anisotropic_samplers_are_raised_and_never_lowered() {
-        assert_eq!(raised(4, true, None), 4);
-        assert_eq!(raised(4, true, Some(16)), 16);
-        assert_eq!(raised(2, true, Some(8)), 8);
-        assert_eq!(raised(16, true, Some(8)), 16);
-        assert_eq!(raised(1, true, Some(16)), 1);
-        assert_eq!(raised(4, false, Some(16)), 4);
     }
 }
