@@ -2193,7 +2193,7 @@ fn glass_safe_device(device: u32) -> bool {
         | 0x7424 | 0x743F // Navi 24
         | 0x744C // Navi 31
         | 0x747E // Navi 32
-        | 0x73F0 | 0x7480 | 0x7483 | 0x7499 | 0x749F // Navi 33
+        | 0x73F0 | 0x7480 | 0x7483 | 0x7499 | 0x749F // Navi 33 (0x73F0 = RX 7600M XT)
     )
 }
 
