@@ -2151,6 +2151,10 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
         larp_shader::emit::set_host_nvidia(nvidia);
         larp_shader::emit::set_host_amd(amd);
         larp_shader::emit::set_host_rdna2(rdna2);
+        // An RX 9000 card (RDNA 4): fast float math stays on there by default
+        // (vodka-rdna c9d5ed1, #58, #65).
+        let rdna4 = amd && larp_shader::emit::rdna4_device(desc.DeviceId);
+        larp_shader::emit::set_host_rdna4(rdna4);
         if amd {
             crate::pipeline::set_glass_safe_device(desc.DeviceId);
         }
@@ -2221,6 +2225,7 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
         if amd {
             tracing::info!(
                 rdna2,
+                rdna4,
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
                 heap_first_lane = larp_shader::emit::heap_first_lane_enabled(),
                 coherent_views = larp_shader::emit::coherent_views_enabled(),
