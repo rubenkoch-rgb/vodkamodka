@@ -203,6 +203,82 @@ pub fn loop_report() -> bool {
     })
 }
 
+/// Whether this process runs under Wine (ntdll exports `wine_get_version`), as `larp-gpu`'s
+/// `host::on_wine` tells: the default of the translator switches measured on Windows only.
+fn on_wine() -> bool {
+    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINE.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+            // SAFETY: plain lookups in ntdll, always loaded.
+            unsafe {
+                let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+                !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    })
+}
+
+/// What `name` says: `Some(true)` for `1`, `Some(false)` for `0`, `None` otherwise (unset too).
+fn switch_said(name: &str) -> Option<bool> {
+    match std::env::var(name).ok().as_deref().map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }
+}
+
+/// The default of the translator switches measured on an RX 7900 XT under Windows only: on
+/// for an RDNA 3 host (AMD, neither RX 6000 nor RX 9000) on Windows, off elsewhere. Read at
+/// each call, after the host device says its vendor and family, so the cache key and the
+/// translation agree.
+fn rdna3_windows_default() -> bool {
+    lower::host_is_amd()
+        && !lower::host_is_rdna2()
+        && !lower::host_is_rdna4()
+        && !RX_9000.load(std::sync::atomic::Ordering::Relaxed)
+        && !on_wine()
+}
+
+/// `LARP_LOOP_EXIT`: a loop whose back edge is a block of its own (a latch reached from one
+/// branch whose other side leaves the loop) meets its iteration limit ([`loop_limit`]) in that
+/// branch and leaves through the loop's own exit, as a loop whose branch goes straight back
+/// already does, instead of returning from the program at the latch. That return inside each
+/// loop made AMD's compiler keep the values of the whole program live through its loops
+/// (CS_Gather_Classified_19: 256 VGPRs and spills, 144 without). A lane stopped by the limit
+/// then goes on after the loop (a pixel lane is no longer discarded there). On by default on
+/// RDNA 3 under Windows (measured on an RX 7900 XT), off elsewhere and under Wine;
+/// `0` / `1` say otherwise. Part of the translation: the shader cache keys on it
+/// ([`crate::SWITCHES`], and its value as this host takes it). Ported from cool_fox 6becc5fc2.
+pub fn loop_exit() -> bool {
+    static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let said = *ON.get_or_init(|| switch_said("LARP_LOOP_EXIT"));
+    said.unwrap_or_else(rdna3_windows_default)
+}
+
+/// `LARP_JOIN_EDGES`: empty edge blocks are left out of the module
+/// ([`bitcode::Module::skip_empty_edges`]), so that a loop whose exits all lead to one join
+/// has one exit block, as DXC's code has, not one empty block per exit, which the AMD
+/// compiler joined behind per-lane flags (CS 8cb27ccf 144 -> 72 VGPRs, 57724872 96 -> 45).
+/// Exact: no instruction moves. Off by default (it crashed the RX 7900 XTX driver's compiler
+/// on three decal programs); `0` / `1` say otherwise. Part of the
+/// translation: the shader cache keys on it ([`crate::SWITCHES`], and its value as this host
+/// takes it). Ported from cool_fox 1e316adbe.
+pub fn join_edges() -> bool {
+    static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    // Off unless asked: on an RX 7900 XTX (driver amdxc64, Dec 2026) three decal pixel
+    // programs (624563dd4b610b6c, ed434f9a85e32131, 5011c961c696f7e4) crashed the driver's
+    // compiler (0xc0000005 at amdxc64.dll+0x7380f8) with it on and compiled without it
+    // (`vodka translate --validate --pipelines` over the whole title).
+    let said = *ON.get_or_init(|| switch_said("LARP_JOIN_EDGES"));
+    said.unwrap_or(false)
+}
+
 /// Use the host's float multiply for the legacy multiply family.
 const FAST_MUL_LEGACY: u32 = 256;
 
