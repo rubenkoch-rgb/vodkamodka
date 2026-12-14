@@ -256,6 +256,38 @@ fn tier(device: &ID3D12Device) -> i32 {
     tier
 }
 
+/// Card memory from which streamed geometry is committed whole: 14 GiB, so 16 GB cards whose
+/// driver keeps a few dozen MiB back count, and 8-12 GB cards stay tile-mapped.
+const GEOMETRY_WHOLE_VRAM: u64 = 14 << 30;
+
+/// Whether a card with `dedicated` bytes is large enough to commit streamed geometry whole.
+fn geometry_whole_fits(dedicated: u64) -> bool {
+    dedicated >= GEOMETRY_WHOLE_VRAM
+}
+
+/// `LARP_GEOMETRY_WHOLE` unset or anything but `0`/`off`/`false`: on.
+fn parse_geometry_whole(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Whether streamed geometry is committed whole on a card with `dedicated` bytes
+/// (`LARP_GEOMETRY_WHOLE=0` keeps it tile-mapped). From larpcity/larp b0d219e6 (#5499).
+fn geometry_whole(dedicated: u64) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = parse_geometry_whole(std::env::var("LARP_GEOMETRY_WHOLE").ok().as_deref());
+        let on = asked && geometry_whole_fits(dedicated);
+        if on {
+            tracing::info!(
+                vram_mb = dedicated >> 20,
+                "streamed geometry: buffers committed whole in card memory, not tile-mapped \
+                 (14 GiB or more; LARP_GEOMETRY_WHOLE=0 keeps them tile-mapped)"
+            );
+        }
+        on
+    })
+}
+
 /// A buffer of `class` was made whole where a reserved one was asked for (counted).
 pub(crate) fn whole(class: Class) {
     WHOLE[class as usize].fetch_add(1, Ordering::Relaxed);
@@ -268,6 +300,14 @@ impl Sparse {
     /// whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
+        // Streamed geometry on a card with at least 14 GiB: committed whole
+        // instead of tile-mapped. Each `UpdateTileMappings` on the graphics
+        // queue holds the copy queue behind it (`Host::copies_behind_tiles`),
+        // which showed as streaming hitches; `pieces` commits the buffer
+        // whole in card memory when this returns `None`.
+        if !cfg!(test) && class == Class::Geometry && geometry_whole(host.adapter_memory()) {
+            return None;
+        }
         if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
             return None;
         }
@@ -720,7 +760,27 @@ pub(crate) mod idle_test {
 
 #[cfg(test)]
 mod tests {
-    use super::{TileRun, coalesce_runs};
+    use super::{TileRun, coalesce_runs, geometry_whole_fits, parse_geometry_whole};
+
+    #[test]
+    fn geometry_whole_from_14_gib_cards() {
+        assert!(!geometry_whole_fits(0));
+        assert!(!geometry_whole_fits(8 << 30));
+        assert!(!geometry_whole_fits(12 << 30));
+        assert!(!geometry_whole_fits((14 << 30) - 1));
+        assert!(geometry_whole_fits(14 << 30));
+        assert!(geometry_whole_fits(16_064 << 20));
+        assert!(geometry_whole_fits(24 << 30));
+    }
+
+    #[test]
+    fn geometry_whole_switch_turns_off_only_when_asked() {
+        assert!(parse_geometry_whole(None));
+        assert!(parse_geometry_whole(Some("1")));
+        assert!(!parse_geometry_whole(Some("0")));
+        assert!(!parse_geometry_whole(Some(" OFF ")));
+        assert!(!parse_geometry_whole(Some("false")));
+    }
 
     #[test]
     fn coalesce_contiguous_mapped_and_null_runs() {
