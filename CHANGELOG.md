@@ -7,9 +7,6 @@ On top of 0.7.3-amd.1, open VODKA pull requests that touch Radeon RX 7000 pictur
   showing flickering dark 2x2 quads (VODKA #1926, RX 9070 XT tested in play). vodkamodka keeps
   its five RDNA exclusions next to it; unset and `rdna-exclusions` key the translation cache as
   `rdna-exclusions+glass`, `LARP_KILLS_GO_ON=all` restores the old translation.
-- #2209: shoreline float textures that partly overlap stay separate when they carry extra resource
-  flags (AMD uses the placed-heap path; VODKA #2203/#2206 black or transparent sand at the water on
-  RX 7800 XT). Can use a little more VRAM.
 - #1975 (from LarpCity 00779b82): wave32 pixel and vertex programs keep lane ids 0-31 on 64-lane
   host waves (Radeon), fixing a repeated lane id in a glass shader.
 - #2178: a broken lane table fails that one translation instead of aborting the process
@@ -17,7 +14,8 @@ On top of 0.7.3-amd.1, open VODKA pull requests that touch Radeon RX 7000 pictur
 - #2192, #2169: no FSR context creation, dispatch or FidelityFX version discovery on a removed
   device, so a driver reset ends with a clean error instead of a second fault.
 
-Checked and already in 0.7.3: #2060 (ray query fields read only after a hit). Not taken: #2259
+Checked and already in 0.7.3: #2060 (ray query fields read only after a hit). Taken and reverted: #2209 (shoreline float textures kept separate with extra flags): the first
+run on the RX 7900 XTX showed red water with it, and its author had not tested it in game. Not taken: #2259
 (shadow reconstruction, tested on NVIDIA only), #2116 (VirtualFree guard, large and untested on
 0.7.3), #2198 (opt-in variant of #1928).
 
