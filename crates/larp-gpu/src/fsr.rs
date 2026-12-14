@@ -97,6 +97,31 @@ const REQUIRED: [usize; 3] = [0, 1, 2];
 const DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
 const MV_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
+/// FSR's own automatic exposure (`FFX_UPSCALE_ENABLE_AUTO_EXPOSURE`, 0x20).
+const AUTO_EXPOSURE: u32 = 1 << 5;
+
+/// `LARP_FSR_AUTO_EXPOSURE=0` (`off`, `false`, `no`): the upscaler context is made without
+/// FSR's automatic exposure, which the title asks for. Unset or any other word keeps the
+/// title's flags. Ported from larpcity/larp #1206 (vanya890).
+fn without_auto_exposure() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| parse_without_auto_exposure(std::env::var("LARP_FSR_AUTO_EXPOSURE").ok().as_deref()))
+}
+
+fn parse_without_auto_exposure(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// `LARP_FSR_PRE_EXPOSURE=<positive number>`: the pre-exposure each upscale is given in place
+/// of the title's. Invalid, zero, negative and non-finite values are ignored.
+fn pre_exposure_override() -> Option<f32> {
+    static VALUE: OnceLock<Option<f32>> = OnceLock::new();
+    *VALUE.get_or_init(|| parse_pre_exposure(std::env::var("LARP_FSR_PRE_EXPOSURE").ok().as_deref()))
+}
+
+fn parse_pre_exposure(value: Option<&str>) -> Option<f32> {
+    value?.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0)
+}
 
 /// The runtime's answer, at the first ask.
 static PREPARED: OnceLock<Result<String, String>> = OnceLock::new();
@@ -295,7 +320,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     }
     let mut create = CreateUpscale {
         header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
-        flags: title.flags,
+        flags: if without_auto_exposure() { title.flags & !AUTO_EXPOSURE } else { title.flags },
         max_render: title.max_render,
         max_upscale: title.max_upscale,
         message: Some(message as Message),
@@ -319,7 +344,10 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     CREATED.fetch_add(1, Relaxed);
     let running = ffx::provider(&mut context);
     tracing::info!(
-        flags = format_args!("{:#x}", title.flags),
+        flags = format_args!("{:#x}", create.flags),
+        title_flags = format_args!("{:#x}", title.flags),
+        auto_exposure = create.flags & AUTO_EXPOSURE != 0,
+        pre_exposure = ?pre_exposure_override(),
         max_render = format_args!("{}x{}", title.max_render[0], title.max_render[1]),
         max_upscale = format_args!("{}x{}", title.max_upscale[0], title.max_upscale[1]),
         headers = version.map_or("none".to_owned(), |v| format!("{}.{}.{}", v >> 22, (v >> 12) & 0x3FF, v & 0xFFF)),
@@ -431,6 +459,9 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             let sharpness = crate::sharpen::strength();
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
+            if let Some(pre_exposure) = pre_exposure_override() {
+                d.pre_exposure = pre_exposure;
+            }
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             result = Some(context.record(title.reset != 0, |handle, reset| {
                 d.reset = u8::from(reset);
@@ -516,3 +547,30 @@ pub(crate) fn report(frames: f64) -> String {
 
 #[cfg(test)]
 mod history_tests;
+
+#[cfg(test)]
+mod exposure_tests {
+    use super::{parse_pre_exposure, parse_without_auto_exposure};
+
+    #[test]
+    fn auto_exposure_is_cleared_only_when_asked() {
+        assert!(!parse_without_auto_exposure(None));
+        assert!(!parse_without_auto_exposure(Some("1")));
+        assert!(!parse_without_auto_exposure(Some(" on ")));
+        assert!(parse_without_auto_exposure(Some("0")));
+        assert!(parse_without_auto_exposure(Some(" OFF ")));
+        assert!(parse_without_auto_exposure(Some("false")));
+        assert!(parse_without_auto_exposure(Some("no")));
+    }
+
+    #[test]
+    fn pre_exposure_takes_only_positive_finite_numbers() {
+        assert_eq!(parse_pre_exposure(None), None);
+        assert_eq!(parse_pre_exposure(Some(" 0.25 ")), Some(0.25));
+        assert_eq!(parse_pre_exposure(Some("0")), None);
+        assert_eq!(parse_pre_exposure(Some("-1")), None);
+        assert_eq!(parse_pre_exposure(Some("NaN")), None);
+        assert_eq!(parse_pre_exposure(Some("inf")), None);
+        assert_eq!(parse_pre_exposure(Some("x")), None);
+    }
+}
