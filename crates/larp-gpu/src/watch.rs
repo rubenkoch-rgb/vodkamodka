@@ -619,28 +619,36 @@ fn ask_ahead_ranges(ranges: &[(usize, usize)], allow_singletons: bool) -> Vec<(u
     covered
 }
 
-/// Append successful asks for uncovered pieces. Both inputs are ordered
-/// by first page: `ask_run` visits the left half before the right. Only the
-/// original runs need a cursor, as successful pieces extend `through`
-/// immediately. Merge the combined ranges once after the scan.
+/// Append successful singletons for one final merge (victorportelada,
+/// VODKA #1019). Both inputs are ordered by start: `ask_run` visits the
+/// left half first. An earlier singleton can cover a later piece by
+/// reaching into a batch that starts *after* that piece's start.
 fn ask_singletons(
     pieces: &[(usize, usize)],
     covered: &mut Vec<(usize, usize)>,
     mut ask: impl FnMut(usize, usize) -> bool,
 ) {
-    let runs = covered.len();
+    debug_assert!(covered.is_sorted_by_key(|r| r.0));
+    let batches = covered.len();
     let mut next = 0;
     let mut through = 0;
     for &(first, last) in pieces {
-        // A piece and a run can cover the next piece together. Include
-        // adjacent runs too, so no page is reset by an extra kernel ask.
-        while next < runs && covered[next].0 <= first.max(through) {
+        // A gap before first no longer matters. Beyond first, only extend
+        // through touching batches. Never count a failed query as coverage.
+        while next < batches && covered[next].0 <= first.max(through) {
             through = through.max(covered[next].1);
             next += 1;
         }
         if last > through && ask(first, last) {
             through = last;
-            covered.push((first, last));
+            // Keep a chain of overlapping successes in one slot.
+            if let Some(tail) = covered[batches..].last_mut()
+                && first <= tail.1
+            {
+                tail.1 = last;
+            } else {
+                covered.push((first, last));
+            }
         }
     }
 }
@@ -3338,7 +3346,7 @@ mod watch_tests {
         CreateFileMappingW, FILE_MAP_ALL_ACCESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
     };
 
-    /// Serializes tests that share `AHEAD`, epoch buckets or `MEM_MAPPED` views.
+    /// Serializes tests that touch `AHEAD` state or install/exercise `MEM_MAPPED` views.
     static WATCH_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     struct MappedView {
@@ -3408,8 +3416,6 @@ mod watch_tests {
 
     #[test]
     fn subpages_accumulate_and_conservatively_promote_on_whole_page_write() {
-        // Pages 0x30_0000 and 0x40_0000 (the ahead test) share epoch bucket 0.
-        let _guard = WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let first = 0x30_0000usize;
         let last = first + 2;
         journal_clear_range(first, last);
@@ -3443,42 +3449,64 @@ mod watch_tests {
     }
 
     #[test]
-    fn singleton_asks_span_grouped_and_individual_coverage() {
-        let pieces = [(1, 4), (2, 6), (3, 8), (3, 11), (4, 5), (5, 6), (8, 10), (10, 11)];
-        let mut covered = vec![(4, 6), (8, 11)];
-        let mut asked = Vec::new();
-        ask_singletons(&pieces, &mut covered, |first, last| {
-            asked.push((first, last));
-            true
-        });
-        merge_page_intervals(&mut covered);
-        assert_eq!(covered, [(1, 11)]);
-        assert_eq!(asked, [(1, 4), (3, 8)]);
+    fn singleton_queries_match_eager_merging_including_failures() {
+        // A successful [0, 3) bridges into three batches, covering [1, 10).
+        // A failure must allow a duplicate to retry. The gap at 10 needs a query.
+        let batches = [(3, 6), (5, 7), (7, 10), (12, 14), (20, 21)];
+        let pieces = [
+            (0, 3),
+            (0, 3),
+            (1, 10),
+            (3, 4),
+            (6, 10),
+            (10, 12),
+            (11, 14),
+            (14, 16),
+            (18, 19),
+            (18, 19),
+        ];
+        for outcomes in 0..(1usize << pieces.len()) {
+            // Reference: the previous per-success sort and merge. Index the
+            // replies by call, so even two identical queries can differ.
+            let mut expected = batches.to_vec();
+            merge_page_intervals(&mut expected);
+            let mut queries = Vec::new();
+            for (first, last) in pieces {
+                if !ahead_contains(&expected, first, last) {
+                    let success = outcomes & (1 << queries.len()) != 0;
+                    queries.push((first, last));
+                    if success {
+                        expected.push((first, last));
+                        merge_page_intervals(&mut expected);
+                    }
+                }
+            }
+            let mut actual = batches.to_vec();
+            let mut calls = Vec::new();
+            ask_singletons(&pieces, &mut actual, |first, last| {
+                let success = outcomes & (1 << calls.len()) != 0;
+                calls.push((first, last));
+                success
+            });
+            merge_page_intervals(&mut actual);
+            assert_eq!(calls, queries, "outcomes {outcomes:b}");
+            assert_eq!(actual, expected, "outcomes {outcomes:b}");
+        }
     }
 
     #[test]
-    fn singleton_asks_respect_gaps_between_unmerged_runs() {
-        let mut covered = vec![(1, 5), (2, 3), (5, 7), (8, 12)];
-        let mut asked = Vec::new();
-        ask_singletons(&[(1, 7), (2, 12), (8, 12)], &mut covered, |first, last| {
-            asked.push((first, last));
-            false
-        });
-        assert_eq!(asked, [(2, 12)]);
-    }
-
-    #[test]
-    fn singleton_asks_only_advance_after_success() {
-        let pieces = [(0, 3), (0, 3), (1, 3), (6, 8), (7, 9), (8, 10)];
-        let mut covered = Vec::new();
-        let mut asked = Vec::new();
-        ask_singletons(&pieces, &mut covered, |first, last| {
-            asked.push((first, last));
-            asked.len() != 1 && first != 7
-        });
-        merge_page_intervals(&mut covered);
-        assert_eq!(covered, [(0, 3), (6, 10)]);
-        assert_eq!(asked, [(0, 3), (0, 3), (6, 8), (7, 9), (8, 10)]);
+    fn singleton_chains_reuse_one_slot_and_leave_gaps_uncovered() {
+        let pieces: Vec<_> = (0..512)
+            .flat_map(|i| [(4 * i, 4 * i + 2), (4 * i + 1, 4 * i + 3)])
+            .collect();
+        let mut covered = Vec::with_capacity(512);
+        let capacity = covered.capacity();
+        ask_singletons(&pieces, &mut covered, |_, _| true);
+        assert_eq!(covered.capacity(), capacity);
+        assert_eq!(covered.len(), 512);
+        for (i, &range) in covered.iter().enumerate() {
+            assert_eq!(range, (4 * i, 4 * i + 3));
+        }
     }
 
     #[test]

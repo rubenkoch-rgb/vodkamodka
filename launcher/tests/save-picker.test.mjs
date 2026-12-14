@@ -25,7 +25,8 @@ function fixture() {
     savesExtra: null, saveSourcesRequest: 0, saveSourcesNotice: undefined, notice: undefined,
     updateInstalling: false, updateRevision: 0, cacheEdit: undefined, pathStates: { cacheDir: { state: 'ok' } },
     settingsRequest: 0, pathFields: [], icons: {},
-    bindingsRevision: 0, bindingsState: { keys: {} }, bindingsLoading: false, capturingBind: null, bindingsReloads: 0,
+    bindingsRevision: 0, bindingsState: { keys: {} }, bindingsSource: { path: 'A/bindings.ini' },
+    bindingsLoading: false, capturingBind: null, bindingsReloads: 0,
     settingValue: () => '', t: key => 'translated ' + key, tx: key => key, esc: String, backendText: String,
     el() {}, renderNotice() {}, updateSetupBadge() {}, flushPendingWrites() {}, saveConfig() {},
     refreshSettings() {}, refreshReady() {}, renderPane() { state.html = state.renderSaves() },
@@ -111,6 +112,23 @@ test('validation finishing on Setup replaces the destination immediately and rej
   await change
 })
 
+test('a data folder change refreshes only bindings that follow the default location', async () => {
+  for (const file of ['', 'custom.ini', 'missing.ini']) {
+    const s = fixture()
+    s.config.paths.bindings = file
+    const pinned = file === 'custom.ini'
+    if (pinned) s.bindingsSource.path = file
+    const initial = s.bindingsState
+    const change = s.changePath('dataDir', 'B')
+    s.requests.at(-1).resolve()
+    assert.ok(await change)
+    assert.equal(s.bindingsState, pinned ? initial : undefined)
+    assert.equal(s.bindingsReloads, pinned ? 0 : 1)
+    s.requests.at(-1).resolve([automatic])
+    await tick()
+  }
+})
+
 test('import success and late errors belong only to the original source and destination', async () => {
   const s = fixture()
   const button = { dataset: { source: 'source', destination: 'A' } }
@@ -126,9 +144,6 @@ test('import success and late errors belong only to the original source and dest
   const change = s.changePath('dataDir', 'B')
   s.requests.at(-1).resolve()
   await change
-  // With no bindings file chosen it follows the data folder: the Keybinds tab drops its state and reloads.
-  assert.equal(s.bindingsState, undefined)
-  assert.equal(s.bindingsReloads, 1)
   s.requests.at(-1).resolve([automatic])
   await tick()
   assert.doesNotMatch(s.html, /imported into A/)

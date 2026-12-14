@@ -474,21 +474,83 @@ fn min_stride(kind: u32) -> Option<u32> {
     }
 }
 
-/// Validates record alignment and returns the scratch byte size `stride * records`.
-fn validate_layout(
+/// Check both the title's resource-relative offsets and the host offsets
+/// after resolving aliases. Their buffer starts need not coincide.
+pub(crate) fn aligned_offsets(src: u64, count: Option<u64>) -> bool {
+    src.is_multiple_of(4) && count.is_none_or(|off| off.is_multiple_of(4))
+}
+
+/// Shared by ordinary indirect execution and the scratch passes.
+fn record_bytes(
     (kind, stride, records): (u32, u32, u32),
     src_offset: u64,
     count_offset: Option<u64>,
 ) -> Option<u64> {
     let min = min_stride(kind)?;
-    if stride < min || !stride.is_multiple_of(4) || !src_offset.is_multiple_of(4) {
+    if stride < min || !stride.is_multiple_of(4) || !aligned_offsets(src_offset, count_offset) {
         return None;
     }
-    if count_offset.is_some_and(|off| !off.is_multiple_of(4)) {
-        return None;
+    Some(u64::from(stride) * u64::from(records))
+}
+
+// Each scratch pass uses 32-bit byte offsets and dispatches a single
+// row of groups with 64 threads each. Neither limit applies to the
+// original argument buffer when the host executes it directly.
+const RECORDS_PER_GROUP: u32 = 64;
+
+fn validate_layout(
+    spec: (u32, u32, u32),
+    src_offset: u64,
+    count_offset: Option<u64>,
+) -> Option<u64> {
+    let bytes = record_bytes(spec, src_offset, count_offset)?;
+    (bytes <= u64::from(u32::MAX) && spec.2.div_ceil(RECORDS_PER_GROUP) <= PART).then_some(bytes)
+}
+
+/// A title buffer before a shadow lookup can widen it to an alias or an
+/// entire allocation. Offsets are relative to this particular resource.
+#[derive(Clone, Copy)]
+pub(crate) struct Buffer {
+    pub base: u64,
+    pub width: u64,
+    pub offset: u64,
+}
+
+impl Buffer {
+    fn address(self, len: u64) -> Option<u64> {
+        if self.base == 0 || self.offset.checked_add(len)? > self.width {
+            return None;
+        }
+        let at = self.base.checked_add(self.offset)?;
+        at.checked_add(len)?;
+        Some(at)
     }
-    let bytes = u64::from(stride).checked_mul(u64::from(records))?;
-    (bytes <= u64::from(u32::MAX)).then_some(bytes)
+}
+
+pub(crate) struct Records {
+    pub buffer_start: u64,
+    pub address: u64,
+    pub bytes: u64,
+    pub counter: Option<u64>,
+}
+
+/// The GPU count may be written later. Validate the full maximum now,
+/// even when a counter will limit execution to fewer records.
+pub(crate) fn records(
+    spec: (u32, u32, u32),
+    arguments: Buffer,
+    count: Option<Buffer>,
+) -> Option<Records> {
+    let bytes = record_bytes(spec, arguments.offset, count.map(|b| b.offset))?;
+    Some(Records {
+        buffer_start: arguments.base,
+        address: arguments.address(bytes)?,
+        bytes,
+        counter: match count {
+            Some(b) => Some(b.address(4)?),
+            None => None,
+        },
+    })
 }
 
 /// Shared by the clamp and the host's spending diagnostics (rinsrevenge,
@@ -507,7 +569,8 @@ const SPLIT_BYTES: u64 = SPLIT as u64 * PART_BYTES;
 
 /// Records, in `list`, the non-destructive clamp of the record at `src` of
 /// one dispatch that a program with a group base runs
-/// (`larp_shader::emit::USER_GROUP_BASE`), one of [`OVER`], into a
+/// (`larp_shader::emit::USER_GROUP_BASE`), from [`OVER`] or a large
+/// redirected full-resolution water resolve, into a
 /// device-local scratch buffer ([`record_clamp_at`]). Each of the [`SPLIT`]
 /// consecutive records covers up to [`PART`] groups in x, with unused
 /// records set to zero groups. Returns the buffer and its starting offset.
@@ -658,7 +721,7 @@ const BOUNDED: &[(&str, Bound)] = &[
     ("764ca63daec9c616", Bound::Cpu), // BatchCullMeshlets_ParaboloidShadows
     ("776d835da5ffa646", Bound::Writer), // Gather_Classified_18
     ("782e8e19cfa21ce1", Bound::Writer), // GatherRaymarchedLocalLightsClassified12
-    (LOCAL_LIGHTS_20, Bound::Writer),
+    ("7a071f906f98311b", Bound::Writer), // GatherRaymarchedLocalLightsClassified20
     ("7c1419b5888b6d38", Bound::Writer), // Gather_Classified_4
     ("7cd148448c6f5f5e", Bound::Screen), // ClearTileSingleRender
     ("84eafa50504bc9ef", Bound::Writer), // Gather_Classified_16
@@ -709,10 +772,6 @@ const BOUNDED: &[(&str, Bound)] = &[
     ("ff6fdf23ce0b9048", Bound::Screen), // SpatialFilter
 ];
 
-/// GatherRaymarchedLocalLightsClassified20. The breadcrumb in #1462
-/// identifies the command, not the contents of its argument buffer.
-pub(crate) const LOCAL_LIGHTS_20: &str = "7a071f906f98311b";
-
 /// RT lighting dispatches that normally bypass the clamp. Adapted from
 /// shadow9owo's iceboerg00/larp-amd#873 (82e580c). Keep sorted by hash.
 const GUARDED: &[&str] = &[
@@ -728,7 +787,6 @@ const GUARDED: &[&str] = &[
     "3d121c93c7f9a057", // GatherAlphaVBuffer
     "41d9434155880e8a", // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed
     "6d7fe7745ab9c6d8", // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar
-    LOCAL_LIGHTS_20,
     "8e5d070d8d4793ea", // RaytraceVBuffer_RayBinning_ShaderBinning_Shared_WithFar
     "9ac4b1d124bf5473", // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning
     "a74a0746279f960d", // IrradianceCache_GatherVBuffer
@@ -944,7 +1002,7 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
             l.SetComputeRootShaderResourceView(1, src_gpu);
             l.SetComputeRootShaderResourceView(2, count_gpu);
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
-            l.Dispatch(records.div_ceil(64), 1, 1);
+            l.Dispatch(records.div_ceil(RECORDS_PER_GROUP), 1, 1);
         }
     }
 }
@@ -960,15 +1018,60 @@ mod guarded_tests {
 
     #[test]
     fn every_guarded_program_is_found() {
-        assert_eq!(bounded("7a071f906f98311b"), Some(Bound::Writer));
-        assert!(guarded("7a071f906f98311b"));
-        assert!(!guarded("7a071f906f98311c"));
         assert!(guarded("3592426e3e9142d8"));
         assert!(guarded("b58eb3ca6ee46427"));
         for h in GUARDED {
             assert!(guarded(h), "{h}");
         }
         assert!(!guarded("0000000000000000"));
+    }
+
+    #[test]
+    fn indirect_records_use_the_supplied_buffers_even_with_wider_aliases() {
+        let args = Buffer { base: 0x10000, width: 76, offset: 64 };
+        let count = Buffer { base: 0x20000, width: 8, offset: 4 };
+        for kind in [2, 10] {
+            let spec = (kind, 12, 1);
+            let r = records(spec, args, Some(count)).unwrap();
+            assert_eq!((r.address, r.bytes, r.counter), (0x10040, 12, Some(0x20004)));
+            assert!(records(spec, Buffer { width: 75, ..args }, None).is_none());
+            assert!(records(spec, Buffer { offset: 62, ..args }, None).is_none());
+            assert!(records(spec, args, Some(Buffer { width: 7, ..count })).is_none());
+            assert!(records(spec, args, Some(Buffer { offset: 2, ..count })).is_none());
+            assert!(records((kind, 12, 2), args, Some(count)).is_none());
+        }
+        let end = Buffer { base: 0x2000, width: 16, offset: 16 };
+        assert!(records((0, 16, 1), end, None).is_none());
+        let empty = records((0, 16, 0), end, None).unwrap();
+        assert_eq!((empty.address, empty.bytes), (0x2010, 0));
+        assert!(records((0, 16, 0), Buffer { offset: 20, ..end }, None).is_none());
+    }
+
+    #[test]
+    fn indirect_records_check_both_ends_and_preserve_64_bit_ranges() {
+        let args = Buffer { base: 4096, width: u64::MAX, offset: 0 };
+        let spec = (1, 24, 2);
+        assert_eq!(records(spec, args, None).unwrap().bytes, 48);
+        assert!(records((1, 16, 1), args, None).is_none());
+        assert!(records((1, 21, 1), args, None).is_none());
+        assert!(records(spec, Buffer { offset: u64::MAX - 3, ..args }, None).is_none());
+        assert!(records(spec, Buffer { base: u64::MAX - 15, ..args }, None).is_none());
+        assert!(records(spec, Buffer { base: u64::MAX - 15, offset: 16, ..args }, None).is_none());
+        assert!(records(spec, args, Some(Buffer { base: u64::MAX - 3, ..args })).is_none());
+        let big = (2, 16, 1 << 28);
+        assert_eq!(records(big, args, None).unwrap().bytes, 1 << 32);
+        assert_eq!(validate_layout(big, 0, None), None);
+    }
+
+    #[test]
+    fn indirect_host_offsets_and_scratch_dispatch_must_fit() {
+        assert!(aligned_offsets(0, Some(4)));
+        assert!(!aligned_offsets(2, Some(4)));
+        assert!(!aligned_offsets(4, Some(2)));
+        let limit = PART * RECORDS_PER_GROUP;
+        assert_eq!(validate_layout((2, 12, limit), 0, None), Some(u64::from(limit) * 12));
+        assert_eq!(validate_layout((2, 12, limit + 1), 0, None), None);
+        assert!(record_bytes((2, 12, limit + 1), 0, None).is_some());
     }
 
     #[test]
@@ -1227,7 +1330,11 @@ mod tests {
 
     // Adapted from larpcity/larp via KleynArt's #601. Read the real clamp
     // output so a shader regression cannot pass by matching a CPU model.
-    fn clamp_on_card<const N: usize>(given: [u32; 3]) -> [[u32; 3]; N] {
+    fn split_on_card(given: [u32; 3]) -> [[u32; 3]; SPLIT as usize] {
+        split_on_card_for("2dc364df5d3278b8", given)
+    }
+
+    fn split_on_card_for(hash: &str, given: [u32; 3]) -> [[u32; 3]; SPLIT as usize] {
         use crate::hostmem::Pool;
 
         let host = host().expect("D3D12 host");
@@ -1235,20 +1342,14 @@ mod tests {
         // SAFETY: the mapped upload buffer holds one dispatch record.
         unsafe { data.cast::<[u32; 3]>().write_unaligned(given) };
         let clamp = host.new_list().unwrap();
-        let (dst, at) = if N == 1 {
-            bound_guarded(&clamp, (&src, 0), PART_BYTES as u32, 1, None)
-        } else {
-            assert_eq!(N, SPLIT as usize);
-            bound_split(&clamp, (&src, 0), "2dc364df5d3278b8")
-        }.unwrap();
+        let (dst, at) = bound_split(&clamp, (&src, 0), hash).unwrap();
         clamp.close();
         host.execute(&[&clamp]);
 
-        let bytes = PART_BYTES * N as u64;
-        let back = host.read_back_buffer(Pool::ReadBack, bytes).unwrap();
+        let back = host.read_back_buffer(Pool::ReadBack, SPLIT_BYTES).unwrap();
         let copy = host.new_list().unwrap();
-        // SAFETY: the clamp has completed and both ranges cover N records.
-        unsafe { copy.list.CopyBufferRegion(&back, 0, &dst, at, bytes) };
+        // SAFETY: the clamp has completed and both ranges cover SPLIT records.
+        unsafe { copy.list.CopyBufferRegion(&back, 0, &dst, at, SPLIT_BYTES) };
         copy.note_gpu_work();
         copy.close();
         host.execute(&[&copy]);
@@ -1256,7 +1357,7 @@ mod tests {
         let records = unsafe {
             let mut mapped = std::ptr::null_mut();
             back.Map(0, None, Some(&mut mapped)).unwrap();
-            let records = mapped.cast::<[[u32; 3]; N]>().read_unaligned();
+            let records = mapped.cast::<[[u32; 3]; SPLIT as usize]>().read_unaligned();
             back.Unmap(0, Some(&D3D12_RANGE::default()));
             records
         };
@@ -1266,23 +1367,22 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires D3D12 to read back guarded records without executing the indirect work"]
-    fn guarded_dispatch_keeps_valid_counts_and_limits_excess_work() {
-        for (request, expected) in [
-            ([9180, 1, 1], [9180, 1, 1]),
-            ([0, 1, 1], [0, 1, 1]),
-            ([u32::MAX, 1, 1], [PART, 1, 1]),
-            ([1, u32::MAX, 1], [1, PART, 1]),
-            ([PART, PART, PART], [0, 0, 0]),
+    #[ignore = "requires D3D12 to run the clamp and read back its records"]
+    fn water_resolve_records_preserve_every_group_at_native_4k() {
+        for (tiles, expected) in [
+            (16_383, [65_532, 0, 0, 0]),
+            (16_384, [PART, 1, 0, 0]),
+            (240 * 135, [PART, 64_065, 0, 0]),
+            (240 * 136, [PART, 65_025, 0, 0]),
         ] {
-            assert_eq!(clamp_on_card::<1>(request), [expected], "{request:?}");
+            let records = split_on_card_for("9a33a94e28209a2f", [4 * tiles, 1, 1]);
+            assert_eq!(records, expected.map(|x| [x, 1, 1]));
         }
     }
 
     #[test]
     #[ignore = "requires D3D12 to run the clamp and read back its records"]
     fn the_card_writes_every_group_into_one_part() {
-        let split_on_card = clamp_on_card::<{ SPLIT as usize }>;
         for (given, expected) in [
             (0, [0, 0, 0, 0]),
             (1, [1, 0, 0, 0]),

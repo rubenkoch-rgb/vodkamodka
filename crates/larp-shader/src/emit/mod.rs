@@ -103,8 +103,10 @@ mod bitcode;
 mod widen_tests;
 #[cfg(test)]
 mod partial_wave_tests;
+#[cfg(test)]
+mod buffer_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, enable_shadow_lane_pairs, rules_for, water_resolve_enabled, water_resolve_for};
+pub use by_hash::{classifier_uint, code_key, rules_for};
 pub mod sites;
 mod container;
 mod counted;
@@ -201,9 +203,26 @@ const FAST_MUL_LEGACY: u32 = 256;
 /// emulations.
 pub(crate) const FAST_FP: u32 = 512;
 
+static RX_9000: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+// VGLALALA, vodka-rdna #76. Keep v0.7.0's default pass mask on the
+// reported RX 9070 and 9060 families. Don't infer it for unknown PCI IDs.
+fn rx_9000_device(vendor: u32, device: u32) -> bool {
+    vendor == 0x1002 && matches!(device, 0x7550 | 0x7590)
+}
+
+/// Record the selected adapter before preparation or gameplay creates a cache key.
+pub fn set_host_rx_9000(vendor: u32, device: u32) -> bool {
+    let selected = rx_9000_device(vendor, device);
+    RX_9000.store(selected, std::sync::atomic::Ordering::Relaxed);
+    selected
+}
+
 /// The lowering and clean-up passes that run before DXIL is written.
 /// `LARP_SHADER_OPT`:
-/// - unset: every pass.
+/// - unset: every pass except fast floating-point math on AMD devices
+///   outside the RX 9000 allowlist. `LARP_AMD_FAST_FP=0/1` overrides both
+///   fast passes on AMD.
 /// - `0`: disable all optional passes.
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
@@ -233,54 +252,74 @@ pub(crate) const FAST_FP: u32 = 512;
 /// ([`amd_strict_fp`]): it is read at each call, after the host device says its vendor, so the
 /// cache key and the translation agree.
 pub fn shader_opt() -> u32 {
-    static PASSES: std::sync::OnceLock<(u32, bool)> = std::sync::OnceLock::new();
-    let (passes, asked) = *PASSES.get_or_init(|| {
-        let value = std::env::var("LARP_SHADER_OPT").ok();
-        let asked = value.as_deref().is_some_and(|v| !v.trim().is_empty());
-        (parse_shader_opt(value.as_deref()), asked)
+    // A tool may ask before a device is selected. Cache the parsed options,
+    // then choose the effective mask for both translation and the cache key.
+    static PASSES: std::sync::OnceLock<ShaderPasses> = std::sync::OnceLock::new();
+    let passes = PASSES.get_or_init(|| {
+        let mask = std::env::var("LARP_SHADER_OPT").ok();
+        let fast = std::env::var("LARP_AMD_FAST_FP").ok();
+        ShaderPasses::new(mask.as_deref(), fast.as_deref())
     });
-    if !asked && amd_strict_fp() {
-        passes & !FAST_MUL_LEGACY
+    if !host_is_amd() {
+        passes.other
+    } else if RX_9000.load(std::sync::atomic::Ordering::Relaxed) || lower::host_is_rdna4() {
+        passes.rx_9000
     } else {
-        passes
+        passes.radeon
     }
 }
 
-/// Whether an AMD host uses NaN/Inf-safe fast float math (`FAST_FP` with `0x19` instead of
-/// `0x1f`, and `FAST_MUL_LEGACY` off; `LARP_AMD_FAST_FP=1` restores full `0x1f` +
-/// `FAST_MUL_LEGACY`). With `nnan`/`ninf` (`0x02 | 0x04`) and `FAST_MUL_LEGACY`, `amdxc64.dll`
-/// optimized away NaN/Inf guards and turned `0 * Inf` into NaN, producing solid black patches
-/// in shaded areas on RX 6000/7000/9000 cards (issues #22, #23, #38).
-///
-/// RX 9000 cards (RDNA 4) keep fast float math by default: there the strict form hangs the
-/// device on the first world frame in `Gather_Classified_0` (`c7feccae4e01e454`, #65) and
-/// leaves dark squares on edges against the sky (#58), and v1.2.3's fast form ran clean.
-/// `LARP_AMD_FAST_FP=1` keeps fast math on any AMD card, `=0` makes it strict on any.
+struct ShaderPasses {
+    other: u32,
+    radeon: u32,
+    rx_9000: u32,
+}
+
+impl ShaderPasses {
+    fn new(mask: Option<&str>, fast: Option<&str>) -> Self {
+        let other = shader_passes(mask, fast, false);
+        let radeon = shader_passes(mask, fast, true);
+        // Both masks already honor an explicit LARP_SHADER_OPT. Only a
+        // recognized AMD override should replace the family default.
+        let rx_9000 = if lighting_override(fast).is_some() { radeon } else { other };
+        Self { other, radeon, rx_9000 }
+    }
+}
+
+/// Whether an AMD host uses NaN/Inf-safe fast float math: `FAST_FP` emits `0x19`
+/// (`UnsafeAlgebra | nsz | arcp`) instead of `0x1f`, and `FAST_MUL_LEGACY` stays off.
+/// With `nnan`/`ninf` and `FAST_MUL_LEGACY`, `amdxc64.dll` optimized NaN/Inf guards away
+/// and turned `0 * Inf` into NaN (black patches in shade on RX 6000/7000, vodka-rdna
+/// #22, #23, #38); the safe form keeps the speed without them (vodka-rdna 1.4.0, 72a4ee1).
+/// RX 9000 (RDNA 4) keeps full fast math. `LARP_AMD_FAST_FP=1` keeps full fast math on
+/// any AMD card, `=0` turns fast float math off entirely (VODKA 0.7.1's Radeon default).
 pub fn amd_strict_fp() -> bool {
     static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    let asked = *ASKED.get_or_init(|| read_amd_fast_fp(std::env::var("LARP_AMD_FAST_FP").ok().as_deref()));
-    strict_fp_for(lower::host_is_amd(), lower::host_is_rdna4(), asked)
-}
-
-/// `LARP_AMD_FAST_FP` as read: `Some(true)` for `1`, `Some(false)` for `0`, `None` unset or
-/// anything else (the host's default).
-fn read_amd_fast_fp(value: Option<&str>) -> Option<bool> {
-    match value.map(str::trim) {
-        Some("1") => Some(true),
-        Some("0") => Some(false),
-        _ => None,
-    }
+    let asked = *ASKED.get_or_init(|| lighting_override(std::env::var("LARP_AMD_FAST_FP").ok().as_deref()));
+    strict_fp_for(
+        lower::host_is_amd(),
+        lower::host_is_rdna4() || RX_9000.load(std::sync::atomic::Ordering::Relaxed),
+        asked,
+    )
 }
 
 /// [`amd_strict_fp`] of a host (`is_amd`, `rdna4`: an RX 9000 card) and `LARP_AMD_FAST_FP`
-/// as read (`keep_fast`): strict on AMD cards but RDNA 4 unless the switch says.
+/// as read (`keep_fast`): safe form on AMD cards but RDNA 4 unless the switch says.
 fn strict_fp_for(is_amd: bool, rdna4: bool, keep_fast: Option<bool>) -> bool {
     is_amd && !keep_fast.unwrap_or(rdna4)
 }
 
-/// `LARP_SHADER_OPT`'s value; every pass when it is unset or
-/// unreadable.
-fn parse_shader_opt(value: Option<&str>) -> u32 {
+fn lighting_override(value: Option<&str>) -> Option<bool> {
+    match value?.trim() {
+        s if s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true") => Some(true),
+        s if s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") => Some(false),
+        _ => None,
+    }
+}
+
+/// Adapted from VGLALALA/vodka-rdna 91aa79c. Fast math can spread NaN/Inf
+/// through indirect lighting on Radeon. A valid explicit mask still wins.
+fn shader_passes(value: Option<&str>, amd_fast: Option<&str>, amd: bool) -> u32 {
     let parsed = value
         .map(str::trim)
         .and_then(|v| match v.strip_prefix("0x") {
@@ -288,12 +327,21 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             None => v.parse().ok(),
         });
     let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP;
-    parsed.map_or(all, |n| n & all)
+    // Radeon (vodkamodka, from vodka-rdna 1.4.0): NaN/Inf-safe fast float math
+    // (`FAST_FP` with `0x19`, see [`amd_strict_fp`]) and no `FAST_MUL_LEGACY` by default;
+    // `LARP_AMD_FAST_FP=1` everything, `=0` VODKA 0.7.1's conservative mask.
+    let default = match (amd, lighting_override(amd_fast)) {
+        (false, _) | (true, Some(true)) => all,
+        (true, Some(false)) => all & !(FAST_FP | FAST_MUL_LEGACY),
+        (true, None) => all & !FAST_MUL_LEGACY,
+    };
+    parsed.map_or(default, |n| n & all)
 }
 
 #[cfg(test)]
 #[test]
 fn fast_legacy_mul_is_on_by_default_and_can_be_disabled() {
+    let parse_shader_opt = |value| shader_passes(value, None, false);
     assert_ne!(parse_shader_opt(None) & FAST_MUL_LEGACY, 0);
     assert_ne!(parse_shader_opt(Some("invalid")) & FAST_MUL_LEGACY, 0);
     assert_eq!(parse_shader_opt(Some("0x100")), FAST_MUL_LEGACY);
@@ -305,12 +353,58 @@ fn fast_legacy_mul_is_on_by_default_and_can_be_disabled() {
 #[cfg(test)]
 #[test]
 fn fast_fp_is_on_by_default_and_can_be_disabled() {
+    let parse_shader_opt = |value| shader_passes(value, None, false);
     assert_ne!(parse_shader_opt(None) & FAST_FP, 0);
     assert_ne!(parse_shader_opt(Some("invalid")) & FAST_FP, 0);
     assert_eq!(parse_shader_opt(Some("0x200")), FAST_FP);
     assert_eq!(parse_shader_opt(Some("512")), FAST_FP);
     assert_eq!(parse_shader_opt(Some("0")), 0);
     assert_eq!(parse_shader_opt(Some("511")) & FAST_FP, 0);
+}
+
+#[test]
+fn amd_lighting_masks_only_fast_math_unless_explicitly_requested() {
+    let all = shader_passes(None, None, false);
+    let strict = all & !(FAST_FP | FAST_MUL_LEGACY);
+    assert_ne!(strict, all);
+    for mask in [None, Some(""), Some("bogus")] {
+        for fast in [None, Some("0"), Some(" OFF "), Some("false"), Some("typo")] {
+            assert_eq!(shader_passes(mask, fast, true), strict);
+            assert_eq!(shader_passes(mask, fast, false), all);
+        }
+        for fast in ["1", " on ", "TRUE"] {
+            assert_eq!(shader_passes(mask, Some(fast), true), all);
+        }
+    }
+    assert_eq!(shader_passes(Some("0"), Some("1"), true), 0);
+    assert_eq!(shader_passes(Some("0x300"), None, true), FAST_FP | FAST_MUL_LEGACY);
+    assert_eq!(shader_passes(Some("512"), Some("0"), true), FAST_FP);
+}
+
+#[test]
+fn rx_9000_passes_preserve_the_release_mask_and_honor_explicit_settings() {
+    for id in [0x7550, 0x7590] {
+        assert!(rx_9000_device(0x1002, id));
+        assert!(!rx_9000_device(0x10de, id));
+    }
+    for id in [0, 0x73df, 0x73f0, 0x744c, 0x7480, 0x754f, 0x7551, 0x758f, 0x7591, 0x75a0] {
+        assert!(!rx_9000_device(0x1002, id));
+    }
+    let all = shader_passes(None, None, false);
+    let strict = all & !(FAST_FP | FAST_MUL_LEGACY);
+    for mask in [None, Some(""), Some("bad")] {
+        for fast in [None, Some(""), Some("invalid"), Some("1"), Some(" ON ")] {
+            assert_eq!(ShaderPasses::new(mask, fast).rx_9000, all);
+        }
+        for fast in ["0", "false", " OFF "] {
+            let passes = ShaderPasses::new(mask, Some(fast));
+            assert_eq!((passes.other, passes.radeon, passes.rx_9000), (all, strict, strict));
+        }
+    }
+    for fast in [None, Some("1"), Some("0")] {
+        let passes = ShaderPasses::new(Some("0x100"), fast);
+        assert_eq!((passes.other, passes.radeon, passes.rx_9000), (256, 256, 256));
+    }
 }
 
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
@@ -601,7 +695,7 @@ pub fn no_live_quads() -> bool {
 /// [from larp #3535] `LARP_KILLS_GO_ON`: of the pixel programs [`no_live_quads`] takes, those
 /// translated with every lane going on past the kill, the killed ones until the export
 /// ([`lower::with_kills_going_on`]), instead of with the killed lanes leaving at the kill.
-/// `0`, `all` or a list of program hashes ([`read_kills_go_on`]). Unset, it takes every such
+/// `0`, `all`, `rdna-exclusions` or a list of program hashes ([`read_kills_go_on`]). Unset, it takes every such
 /// program on an AMD card but an RX 6000 one ([`kills_go_on_default`]); on another card it
 /// takes none, whatever it says ([`kills_go_on_takes`]). `0` gives the translations from
 /// before this form: the switch to set where the form removes the device.
@@ -616,6 +710,8 @@ pub fn no_live_quads() -> bool {
 enum KillsGoOn {
     /// Not set, or not readable: every such program where [`kills_go_on_default`] holds.
     ByHost,
+    /// Keep the host policy except on five reported AMD driver hangs.
+    RdnaExclusions,
     /// `0`, `off`, `none`, `false`, `no`.
     None,
     /// `1`, `on`, `all`, `true`, `yes`, also as one entry of a list (`all,<hash>`).
@@ -628,6 +724,16 @@ enum KillsGoOn {
 const KILLS_GO_ON_ALL: [&str; 5] = ["1", "on", "all", "true", "yes"];
 const KILLS_GO_ON_NONE: [&str; 5] = ["0", "off", "none", "false", "no"];
 
+// VGLALALA, vodka-rdna #63 (v1.3.3, retained in v1.4.0). Keep this
+// diagnostic opt-in until the driver and foliage comparisons are complete.
+const RDNA_DISCARD_PROGRAMS: [u64; 5] = [
+    0x35df_f737_5942_8365,
+    0x43fc_2af1_f709_20f1,
+    0x59b1_ba49_4f18_c894,
+    0xb375_6505_5f2f_7d3b,
+    0xc10e_7d95_d826_6d2a,
+];
+
 /// [`KillsGoOn`] of a `LARP_KILLS_GO_ON` value, and the entries of a list that are no program
 /// hash and no word for every program, as written (for the log, [`kills_go_on_unread`]).
 fn read_kills_go_on(value: Option<&str>) -> (KillsGoOn, Vec<String>) {
@@ -635,6 +741,9 @@ fn read_kills_go_on(value: Option<&str>) -> (KillsGoOn, Vec<String>) {
     let word = v.to_ascii_lowercase();
     if word.is_empty() {
         return (KillsGoOn::ByHost, Vec::new());
+    }
+    if word == "rdna-exclusions" {
+        return (KillsGoOn::RdnaExclusions, Vec::new());
     }
     if KILLS_GO_ON_NONE.contains(&word.as_str()) {
         return (KillsGoOn::None, Vec::new());
@@ -674,20 +783,19 @@ fn read_kills_go_on(value: Option<&str>) -> (KillsGoOn, Vec<String>) {
 /// (`amdxc64.dll`) unless killed lanes exit immediately (`without_live_quads`):
 /// `larp` #353, `larp-amd` #119, #476, #479, #493, #526, and RX 9070 XT reports on
 /// `vodka-rdna` v1.3.0–v1.3.2 (`b37565055f2f7d3b` in list 28).
-const AMD_UNSAFE_KILLS_GO_ON: [u64; 5] = [
-    0x35df_f737_5942_8365,
-    0x43fc_2af1_f709_20f1,
-    0x59b1_ba49_4f18_c894,
-    0xb375_6505_5f2f_7d3b,
-    0xc10e_7d95_d826_6d2a,
-];
+#[cfg(test)]
+const AMD_UNSAFE_KILLS_GO_ON: [u64; 5] = RDNA_DISCARD_PROGRAMS;
 
 impl KillsGoOn {
     /// Whether the pixel program `hash` has every lane go on past its kills, where `default`
     /// is what unset says ([`kills_go_on_default`]).
     fn takes(&self, default: bool, hash: u64) -> bool {
         match self {
-            KillsGoOn::ByHost => default && AMD_UNSAFE_KILLS_GO_ON.binary_search(&hash).is_err(),
+            // vodkamodka: on AMD the five device-removing pixel programs keep their kills by
+            // default (vodka-rdna 1.3.3 RX 7000 / RX 9000 0x887A0006 fix); VODKA 0.7.1 only
+            // does so with LARP_KILLS_GO_ON=rdna-exclusions.
+            KillsGoOn::ByHost => default && !RDNA_DISCARD_PROGRAMS.contains(&hash),
+            KillsGoOn::RdnaExclusions => default && !RDNA_DISCARD_PROGRAMS.contains(&hash),
             KillsGoOn::None => false,
             KillsGoOn::All => true,
             KillsGoOn::Named(named) => named.binary_search(&hash).is_ok(),
@@ -697,7 +805,9 @@ impl KillsGoOn {
     /// What the translation cache keys: nothing when no program is taken.
     fn key(&self, default: bool) -> Option<String> {
         match self {
-            KillsGoOn::ByHost => default.then(|| "all".to_owned()),
+            // Takes only on an AMD host, where ByHost keeps the exclusions (see `takes`).
+            KillsGoOn::ByHost => default.then(|| "rdna-exclusions".to_owned()),
+            KillsGoOn::RdnaExclusions => default.then(|| "rdna-exclusions".to_owned()),
             KillsGoOn::None => None,
             KillsGoOn::All => Some("all".to_owned()),
             KillsGoOn::Named(named) => {
@@ -742,8 +852,8 @@ fn kills_go_on_default_for(is_amd: bool, rdna2: bool) -> bool {
 /// Whether the PCI device id `device` of an AMD (`0x1002`) adapter is an RDNA 2 card (RX 6000,
 /// discrete), by the ranges Linux's `amdgpu` lists for its chips: Navi 21 (`0x73A0`-`0x73BF`),
 /// Navi 22 (`0x73C0`-`0x73DF`), Navi 23 (`0x73E0`-`0x73FF`) and Navi 24 (`0x7420`-`0x743F`).
-/// Exclude Navi 33's `0x73F0` (gfx1102 in AMD GPUOpen's device_info). The RDNA 2 graphics of APUs (Van Gogh, Rembrandt,
-/// Raphael, Mendocino) are not counted.
+/// The RX 7600M XT (`0x73F0`, Navi 33) is an RDNA 3 exception inside the Navi 23 range.
+/// The RDNA 2 graphics of APUs (Van Gogh, Rembrandt, Raphael, Mendocino) are not counted.
 pub fn rdna2_device(device: u32) -> bool {
     device != 0x73F0 && matches!(device, 0x73A0..=0x73FF | 0x7420..=0x743F)
 }
@@ -907,26 +1017,127 @@ fn emit_forms(
     let _hash = by_hash::enter_hash(hash);
     // and its lowering details by its own hash ([`by_hash::Lowering`])
     let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
-    let mut shader = regular_forms(c, native, p, st, io, res)?;
-    // The stall-guard retry re-enters emit_forms. Compare only once, on
-    // returning to the outer translation with its final guarded result.
-    if let Some(report) = by_hash::shadow_pair_report(hash)
-        && !ir::stall_guard_off()
-    {
-        let paired = try_shadow_pairs(&mut shader, native, p, || lane_pairs(c, native, p));
-        report(hash, paired);
-    }
-    Ok(shader)
+    let chosen = choose_form(c, native, p, st, io, res)?;
+    // Only the winning attempt matters. For instance, 2cc4c197ee29e291
+    // discards an earlier attempt with a divergent barrier.
+    let need_pairs = chosen.loop_barriers || chosen.split_lds_atomics;
+    let paired = need_pairs.then(|| lane_pairs(c, native, p));
+    let hazard = if chosen.loop_barriers {
+        "a group barrier in a loop each lane leaves on its own"
+    } else {
+        "multiple returning LDS counter atomics"
+    };
+    paired_or_refused_for(Ok(chosen.shader), paired, hash, lower::host_max_wave() == 32, hazard)
 }
 
-fn regular_forms(
+/// Keep the pairing decisions attached to their form through widening and retries.
+/// They need not be serialized or carried across translations on a worker.
+struct Form {
+    shader: HostShader,
+    loop_barriers: bool,
+    split_lds_atomics: bool,
+}
+
+impl Form {
+    fn resolved(shader: HostShader) -> Self {
+        Self {
+            shader,
+            loop_barriers: false,
+            split_lds_atomics: false,
+        }
+    }
+}
+
+fn one_console_wave(native: &NativeProgram) -> bool {
+    native.wave64
+        && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
+}
+
+/// Adapted from LarpCity #6131 and #6509. Never use a known unsafe split form on a
+/// 32-lane host. Preserve the existing fallback on a 64-lane host trying its 32-lane retry.
+#[cfg(test)]
+fn paired_or_refused(
+    chosen: Result<HostShader, ShaderError>,
+    paired: Option<Result<(HostShader, Option<u32>), ShaderError>>,
+    hash: u64,
+    host_wave32: bool,
+) -> Result<HostShader, ShaderError> {
+    paired_or_refused_for(
+        chosen,
+        paired,
+        hash,
+        host_wave32,
+        "a group barrier in a loop each lane leaves on its own",
+    )
+}
+
+fn paired_or_refused_for(
+    chosen: Result<HostShader, ShaderError>,
+    paired: Option<Result<(HostShader, Option<u32>), ShaderError>>,
+    hash: u64,
+    host_wave32: bool,
+    hazard: &str,
+) -> Result<HostShader, ShaderError> {
+    let why = match paired {
+        None => return chosen,
+        Some(Ok((shader, wave))) if wave != Some(64) => return Ok(shader),
+        Some(_) if !host_wave32 => return chosen,
+        Some(Err(e @ ShaderError::Unsupported { what: lower::ONLY_DATA, .. })) => return Err(e),
+        Some(Ok(_)) => "the paired form asks for 64-lane waves".to_owned(),
+        Some(Err(ShaderError::Unsupported { what, .. })) => what.to_owned(),
+        Some(Err(e)) => e.to_string(),
+    };
+    Err(ShaderError::Unsupported {
+        offset: 0,
+        what: kept_text(format!(
+            "program {hash:016x}: {hazard}, in a group of one \
+             console wave run as two 32-lane host waves; lane pairs refused: {why}"
+        )),
+    })
+}
+
+/// `text` as the `&'static str` a [`ShaderError`] holds: each distinct text is allocated once
+/// and kept for the life of the process (one per program [`paired_or_refused`] refuses).
+fn kept_text(text: String) -> &'static str {
+    static KEPT: std::sync::Mutex<std::collections::BTreeSet<&'static str>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut kept = KEPT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(&known) = kept.get(text.as_str()) {
+        return known;
+    }
+    let new: &'static str = Box::leak(text.into_boxed_str());
+    kept.insert(new);
+    new
+}
+
+/// A descriptor used only as data is the one refusal that `emit` retries with
+/// measured descriptors. Preserve its original location across unsuccessful forms.
+fn lane_pair_data_refusal(
+    paired: &Result<(HostShader, Option<u32>), ShaderError>,
+) -> Option<(usize, &'static str)> {
+    match paired {
+        Err(ShaderError::Unsupported { offset, what }) if *what == lower::ONLY_DATA => Some((*offset, *what)),
+        _ => None,
+    }
+}
+
+fn settled<T>(r: Result<T, ShaderError>, paired_err: Option<(usize, &'static str)>) -> Result<T, ShaderError> {
+    match (r, paired_err) {
+        (Err(ShaderError::Unsupported { .. }), Some((offset, what))) => Err(ShaderError::Unsupported { offset, what }),
+        (r, _) => r,
+    }
+}
+
+fn choose_form(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
     st: &structure::Structured,
     io: &io::Io,
     res: &resource::Resources,
-) -> Result<HostShader, ShaderError> {
+) -> Result<Form, ShaderError> {
     // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
     // values are the allocation idiom's ([`lower::wave_local`]), before the form that has the
     // two host waves exchange them.
@@ -956,15 +1167,17 @@ fn regular_forms(
     // (a mask with lanes elsewhere is only helped by the exact forms: not by each half-wave
     // on its own)
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
+    let mut paired_err = None;
     if stuck && native.stage == HwStage::Cs && native.wave64 && host_uses_wave32() {
-        let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
+        let done = |r: &Result<(Form, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
         // A program named in [`by_hash`]: as the console runs it, two console lanes to a
         // host thread ([`lane_pairs`]).
         if by_hash::rule(c) == Some(by_hash::Rule::LanePairs) {
             let paired = lane_pairs(c, native, p);
-            if done(&paired) {
-                return paired.map(|(shader, _)| shader);
+            if matches!(&paired, Ok((_, wave)) if *wave != Some(64)) {
+                return paired.map(|(shader, _)| Form::resolved(shader));
             }
+            paired_err = lane_pair_data_refusal(&paired);
         }
         // Each host wave as a wave of its own (`lower::with_local_waves`),
         // for programs still stopped where not every lane runs. Where the
@@ -1112,8 +1325,14 @@ fn regular_forms(
             if ir::stall_guard_off() {
                 ir::note_still_wide();
             } else {
-                let (again, wide) =
-                    ir::without_stall_guard(|| emit_forms(c, native, p, st, io, res));
+                // Decide on lane pairing once, after selecting the winning retry.
+                // Otherwise a refused pairing here can be hidden by the original
+                // wave64 form, even when the refusal would trigger a descriptor retry.
+                let (again, wide) = ir::without_stall_guard(|| {
+                    lower::take_needs();
+                    lower::take_live_quads();
+                    choose_form(c, native, p, st, io, res)
+                });
                 if again.is_ok() && !wide {
                     return again;
                 }
@@ -1158,13 +1377,13 @@ fn regular_forms(
     // Retry unsupported programs only. Threading can separate an unknown
     // register value from its apparent use on a mutually exclusive path.
     if !matches!(original, Err(ShaderError::Unsupported { .. })) {
-        return original;
+        return settled(original, paired_err);
     }
     let edges = threading::constant_edges(p, st);
     if edges.is_empty() {
-        return original;
+        return settled(original, paired_err);
     }
-    let threaded = (|| -> Result<HostShader, ShaderError> {
+    let threaded = (|| -> Result<Form, ShaderError> {
         let tp = ir::thread_edges(p, &edges)?;
         let tst = structure::structure(&tp)?;
         let tio = io::raise(&tp, native)?;
@@ -1199,10 +1418,10 @@ fn regular_forms(
         out.map(|(shader, _)| shader)
     })();
     if threaded.is_err() && deferred_split_joins {
-        return lower::with_split_joins(|| emit_program(c, native, p, st, io, res))
-            .map(|(shader, _)| shader);
+        let split = lower::with_split_joins(|| emit_program(c, native, p, st, io, res));
+        return settled(split.map(|(shader, _)| shader), paired_err);
     }
-    threaded
+    settled(threaded, paired_err)
 }
 
 #[cfg(test)]
@@ -1289,9 +1508,9 @@ fn widen_seeded(
     st: &structure::Structured,
     io: &io::Io,
     res: &resource::Resources,
-    initial: Result<(HostShader, Option<u32>), ShaderError>,
+    initial: Result<(Form, Option<u32>), ShaderError>,
     initial_needs: &[usize],
-) -> Result<(HostShader, Option<u32>), ShaderError> {
+) -> Result<(Form, Option<u32>), ShaderError> {
     widen_can_run(native)?;
     if initial_needs.is_empty() {
         #[cfg(test)]
@@ -1322,7 +1541,7 @@ fn widen(
     native: &NativeProgram,
     p: &ir::Program,
     per_lane_resources: bool,
-) -> Result<(HostShader, Option<u32>), ShaderError> {
+) -> Result<(Form, Option<u32>), ShaderError> {
     widen_can_run(native)?;
     let io = io::raise(p, native)?;
     let per_lane = if per_lane_resources {
@@ -1348,7 +1567,7 @@ fn widen_loop(
     io: &io::Io,
     per_lane: Option<&resource::Resources>,
     mut wide: std::collections::HashSet<usize>,
-) -> Result<(HostShader, Option<u32>), ShaderError> {
+) -> Result<(Form, Option<u32>), ShaderError> {
     // (a thread group of several console waves: see above)
     let several_waves = match native.io {
         crate::native::StageIo::Cs(cs) => {
@@ -1436,40 +1655,6 @@ fn corner_index_mask() -> u32 {
     }
 }
 
-// Try the original control flow only for the measured group shape. Pairing
-// itself also rejects group memory, barriers and unsupported lane operations.
-// The host will bind only one shader, using the same interface either way.
-fn try_shadow_pairs(
-    stock: &mut HostShader,
-    native: &NativeProgram,
-    p: &ir::Program,
-    pair: impl FnOnce() -> Result<(HostShader, Option<u32>), ShaderError>,
-) -> bool {
-    let crate::native::StageIo::Cs(cs) = &native.io else { return false };
-    if native.stage != HwStage::Cs || !native.wave64 || cs.threads != [8, 16, 1] || cs.lds_bytes() != 0
-        || p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "s_barrier")
-    {
-        return false;
-    }
-    let Ok((paired, Some(32))) = pair() else { return false };
-    if paired.stage != stock.stage
-        || paired.user_data != stock.user_data
-        || paired.samplers != stock.samplers
-        || paired.static_samplers != stock.static_samplers
-        || paired.root_cbvs != stock.root_cbvs
-        || paired.root_srvs != stock.root_srvs
-        || paired.root_uavs != stock.root_uavs
-        || paired.root_indexed_views != stock.root_indexed_views
-        || paired.half_views != stock.half_views
-        || paired.slot_views != stock.slot_views
-        || paired.constant_reads != stock.constant_reads
-    {
-        return false;
-    }
-    *stock = paired;
-    true
-}
-
 /// A console wave64 compute program for a host of 32-lane waves, exact and without a group
 /// barrier in its body: the program as the console runs it, each host thread running two
 /// console lanes.
@@ -1484,7 +1669,8 @@ fn try_shadow_pairs(
 ///
 /// For a thread group of whole console waves that uses no group memory (the console waves of
 /// a group then share nothing; each is a host wave of the group's `threads / 2` host
-/// threads).
+/// threads). A single console wave may also use group memory, since both lanes
+/// of each pair access it in console instruction order within one host wave.
 fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<(HostShader, Option<u32>), ShaderError> {
     let per_lane = structure::structure(p)?;
     let wide: std::collections::HashSet<usize> =
@@ -1495,7 +1681,7 @@ fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<
     lower::take_needs();
     let r = lower::with_lane_pairs(|| emit_program(c, native, p, &st, &io, &res));
     lower::take_needs();
-    r
+    r.map(|(form, wave)| (form.shader, wave))
 }
 
 /// The translated program, and the wave size it requires of the host.
@@ -1506,7 +1692,7 @@ fn emit_program(
     st: &structure::Structured,
     io: &io::Io,
     res: &resource::Resources,
-) -> Result<(HostShader, Option<u32>), ShaderError> {
+) -> Result<(Form, Option<u32>), ShaderError> {
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
             Some(part) => signature(part.data),
@@ -1618,7 +1804,14 @@ fn emit_program(
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
     };
-    Ok((shader, wave_size))
+    Ok((
+        Form {
+            shader,
+            loop_barriers: l.loop_barriers,
+            split_lds_atomics: l.split_lds_atomics,
+        },
+        wave_size,
+    ))
 }
 
 /// Per-element interpolation modes from a console container's `PSV0` part,
@@ -1770,6 +1963,27 @@ mod kills_go_on_tests {
 
     const A: u64 = 0xc10e_7d95_d826_6d2a;
     const B: u64 = 0x43fc_2af1_f709_20f1;
+
+    #[test]
+    fn rdna_exclusions_only_change_the_five_programs_on_an_enabled_amd_host() {
+        let (policy, unread) = read_kills_go_on(Some(" RDNA-exclusions "));
+        assert!(unread.is_empty());
+        assert_eq!(policy, KillsGoOn::RdnaExclusions);
+        for hash in super::RDNA_DISCARD_PROGRAMS {
+            assert!(kills_go_on_takes(&KillsGoOn::ByHost, true, true, hash));
+            assert!(!kills_go_on_takes(&policy, true, true, hash));
+            assert!(kills_go_on_takes(&KillsGoOn::All, true, true, hash));
+            assert!(kills_go_on_takes(&KillsGoOn::Named(vec![hash]), true, true, hash));
+        }
+        let other = A + 1;
+        assert!(kills_go_on_takes(&policy, true, true, other));
+        assert!(!kills_go_on_takes(&policy, true, false, other));
+        assert!(!kills_go_on_takes(&policy, false, true, other));
+        assert_eq!(kills_go_on_key_of(true, &policy, true, true).as_deref(), Some("rdna-exclusions"));
+        assert_eq!(kills_go_on_key_of(false, &policy, true, true), None);
+        assert_eq!(kills_go_on_key_of(true, &policy, false, true), None);
+        assert_eq!(kills_go_on_key_of(true, &policy, true, false), None);
+    }
 
     /// `LARP_KILLS_GO_ON` unset takes every program on an AMD host (but an RX 6000 one), and
     /// the cache keys `all` there. `0` and its other words take none and are in no key, so a
@@ -1924,7 +2138,7 @@ mod kills_go_on_tests {
     /// either way; other vendors never take it.
     #[test]
     fn strict_fp_is_off_by_default_on_rdna4_only() {
-        use super::{read_amd_fast_fp, strict_fp_for};
+        use super::{lighting_override as read_amd_fast_fp, strict_fp_for};
         assert!(strict_fp_for(true, false, None));
         assert!(!strict_fp_for(true, true, None));
         assert!(!strict_fp_for(true, false, Some(true)));
@@ -1934,6 +2148,138 @@ mod kills_go_on_tests {
         assert_eq!(read_amd_fast_fp(Some(" 1 ")), Some(true));
         assert_eq!(read_amd_fast_fp(Some("0")), Some(false));
         assert_eq!(read_amd_fast_fp(Some("yes")), None);
+        assert_eq!(read_amd_fast_fp(Some("on")), Some(true));
         assert_eq!(read_amd_fast_fp(None), None);
+    }
+}
+
+#[cfg(test)]
+mod paired_retry_tests {
+    use super::*;
+
+    /// A minimal translated program: what these decisions weigh is which result the program
+    /// carries, not what it holds.
+    fn host_shader() -> HostShader {
+        HostShader {
+            stage: HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        }
+    }
+
+    /// What the lane-pair capture keeps: a refusal naming a descriptor read only as data
+    /// ([`lower::ONLY_DATA`]) -- the one refusal [`emit`] retries with
+    /// [`lower::with_measured_descriptors`] -- at the place it was refused at. Every other
+    /// refusal names nothing that retry acts on, and a success refuses nothing, so neither
+    /// is kept.
+    #[test]
+    fn lane_pair_capture_keeps_only_data_at_its_place() {
+        let data_refused = Err(ShaderError::Unsupported {
+            offset: 0x2F,
+            what: lower::ONLY_DATA,
+        });
+        assert_eq!(
+            lane_pair_data_refusal(&data_refused),
+            Some((0x2F, lower::ONLY_DATA)),
+            "the data refusal is kept, at the place it was refused at",
+        );
+        // Another refusal names nothing the retry acts on.
+        let other_refused = Err(ShaderError::Unsupported {
+            offset: 0x18,
+            what: lower::MASK_ELSEWHERE,
+        });
+        assert_eq!(
+            lane_pair_data_refusal(&other_refused),
+            None,
+            "a refusal naming anything else is not kept",
+        );
+        // A success refuses nothing.
+        let done = Ok((host_shader(), Some(32)));
+        assert_eq!(lane_pair_data_refusal(&done), None, "a success refuses nothing");
+    }
+
+    /// The final form's own refusal, for the [`settled`] tests.
+    fn own_refusal() -> Result<HostShader, ShaderError> {
+        Err(ShaderError::Unsupported {
+            offset: 0x18,
+            what: lower::MASK_ELSEWHERE,
+        })
+    }
+
+    /// The final result with the lane-pair refusal preferred: the [`lower::ONLY_DATA`]
+    /// refusal stands in for the final form's own refusal -- [`emit`] retries it
+    /// alone, and `MEASURED` is set only there -- at the place the lane-pair form was
+    /// refused at. Everything else stands as it is.
+    #[test]
+    fn settled_prefers_the_lane_pair_data_refusal() {
+        let paired = Some((0x2F, lower::ONLY_DATA));
+        // The retry acts on the lane-pair refusal, so it is the one that stands.
+        assert_eq!(
+            settled(own_refusal(), paired),
+            Err(ShaderError::Unsupported {
+                offset: 0x2F,
+                what: lower::ONLY_DATA,
+            }),
+            "the lane-pair data refusal stands, at its own place",
+        );
+        // With no lane-pair refusal, the final form's own refusal stands as it is.
+        assert_eq!(
+            settled(own_refusal(), None),
+            own_refusal(),
+            "with nothing to prefer, the final form's refusal stands",
+        );
+        // A success is never stood in for.
+        assert_eq!(settled(Ok(host_shader()), paired), Ok(host_shader()), "a success stands");
+        // The retry acts on an `Unsupported` refusal alone: any other result stands as it is.
+        assert_eq!(
+            settled::<HostShader>(
+                Err(ShaderError::Isa {
+                    offset: 0x4,
+                    reason: "bad isa",
+                }),
+                paired,
+            ),
+            Err(ShaderError::Isa {
+                offset: 0x4,
+                reason: "bad isa",
+            }),
+            "a refusal that is not `Unsupported` stands",
+        );
+    }
+    #[test]
+    fn emit_forms_preserves_only_data_refusal_for_measured_retry() {
+        let paired = Some(Err(ShaderError::Unsupported {
+            offset: 0x2F,
+            what: lower::ONLY_DATA,
+        }));
+        assert_eq!(
+            paired_or_refused(Ok(host_shader()), paired, 0x1234, true),
+            Err(ShaderError::Unsupported {
+                offset: 0x2F,
+                what: lower::ONLY_DATA,
+            }),
+            "emit_forms must preserve the paired form data-only refusal for the measured retry",
+        );
+    }
+
+    #[test]
+    fn emit_forms_keeps_wave64_fallback_when_lane_pair_data_is_refused() {
+        let paired = Some(Err(ShaderError::Unsupported {
+            offset: 0x2F,
+            what: lower::ONLY_DATA,
+        }));
+        let result = paired_or_refused(Ok(host_shader()), paired, 0x1234, false);
+        assert!(matches!(result, Ok(shader) if shader.stage == HwStage::Cs));
     }
 }

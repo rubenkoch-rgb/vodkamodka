@@ -733,14 +733,13 @@ fn half(v: f32) -> u16 {
 /// Writes `picture` into `to`, rows `pitch` bytes apart, as `texel`s.
 /// The colours are display values: stored as they are in the eight- and
 /// ten-bit formats (which the title's frame fills with display values),
-/// made linear for the float one. HDR10 uploads use the paper white bits
-/// captured with the output, including when a worker draws the panel later.
+/// made linear for the float one.
 ///
 /// # Safety
 /// `to` must be writable for `pitch * picture.height` bytes, and `pitch`
 /// at least `picture.width * texel.bytes()`.
-pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch: usize, pq_white: Option<u32>) {
-    let pq = pq_white.map(f32::from_bits);
+pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch: usize) {
+    let pq = (texel == Texel::Rgb10a2 && crate::hdr::hdr_active()).then(crate::hdr::paper_white);
     let mut pq_cache: std::collections::HashMap<[u8; 3], u32> = std::collections::HashMap::new();
     let linear = |v: u8| {
         let c = f32::from(v) / 255.0;
@@ -816,22 +815,19 @@ mod copy {
         number: u64,
     }
 
-    /// Both drawing paths key their uploads by the same snapshot. A size or
-    /// HDR paper white change also prevents publishing a stale F9 upload.
+    /// Both drawing paths key their uploads by the same snapshot. A size
+    /// change also prevents the worker from publishing an old F9 upload.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) struct Output {
         width: u32,
         height: u32,
         format: DXGI_FORMAT,
         panel_percent: Option<u32>,
-        pq_white: Option<u32>,
     }
 
     impl Output {
-        fn new(place: Place, width: u32, height: u32, format: DXGI_FORMAT, hdr_white: Option<f32>) -> Self {
-            let panel_percent = (place == Place::Corner).then(super::panel_scale);
-            let pq_white = if format == DXGI_FORMAT_R10G10B10A2_UNORM { hdr_white.map(f32::to_bits) } else { None };
-            Self { width, height, format, panel_percent, pq_white }
+        fn new(place: Place, width: u32, height: u32, format: DXGI_FORMAT) -> Self {
+            Self { width, height, format, panel_percent: (place == Place::Corner).then(super::panel_scale) }
         }
     }
 
@@ -908,7 +904,7 @@ mod copy {
     fn prepare_upload(
         host: &crate::host::Host,
         picture: &Picture,
-        output: Output,
+        format: DXGI_FORMAT,
         texel: Texel,
         inset: u32,
     ) -> Option<Prepared> {
@@ -918,7 +914,7 @@ mod copy {
         let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
             Offset: 0,
             Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                Format: output.format,
+                Format: format,
                 Width: picture.width,
                 Height: picture.height,
                 Depth: 1,
@@ -926,7 +922,7 @@ mod copy {
             },
         };
         // SAFETY: the new mapped buffer holds pitch bytes for each row.
-        unsafe { encode(picture, texel, data, pitch as usize, output.pq_white) };
+        unsafe { encode(picture, texel, data, pitch as usize) };
         Some(Prepared { buffer, footprint, inset })
     }
 
@@ -935,7 +931,7 @@ mod copy {
         let format = output.format;
         let look = corner_look(panel, output)?;
         let picture = raster(panel, look);
-        prepare_upload(host, &picture, output, texel(format)?, look.px(CORNER_INSET))
+        prepare_upload(host, &picture, format, texel(format)?, look.px(CORNER_INSET))
     }
 
     #[derive(Clone)]
@@ -990,26 +986,23 @@ mod copy {
         height: u32,
     ) -> Option<PreparedPanels> {
         let texel = texel(format)?;
-        // All panels in this present share one snapshot, even during a live adjustment.
-        let hdr_white = crate::hdr::hdr_active().then(crate::hdr::paper_white);
         let panels: Vec<PanelCopy> = PLACES
             .iter()
             .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
-            .filter_map(|&place| {
-                let output = Output::new(place, width, height, format, hdr_white);
-                prepare_panel_copy(host, output, texel, place)
-            })
+            .filter_map(|&place| prepare_panel_copy(host, format, texel, width, height, place))
             .collect();
         (!panels.is_empty()).then_some(PreparedPanels(panels))
     }
 
     fn prepare_panel_copy(
         host: &crate::host::Host,
-        output: Output,
+        format: DXGI_FORMAT,
         texel: Texel,
+        width: u32,
+        height: u32,
         place: Place,
     ) -> Option<PanelCopy> {
-        let Output { width, height, .. } = output;
+        let output = Output::new(place, width, height, format);
         if place == Place::Corner && perf::off_present() {
             let ready = perf::drawn(output)?;
             return panel_copy_from(width, height, place, &ready);
@@ -1033,7 +1026,7 @@ mod copy {
             let look = look_of(&panel)?;
             let picture = raster(&panel, look);
             let inset = if place == Place::Middle { 0 } else { look.px(CORNER_INSET) };
-            d.panel = Some(prepare_upload(host, &picture, output, texel, inset)?);
+            d.panel = Some(prepare_upload(host, &picture, format, texel, inset)?);
             d.number = number;
         }
         panel_copy_from(width, height, place, d.panel.as_ref()?)
@@ -1091,7 +1084,7 @@ mod copy {
 
         #[test]
         fn only_f9_uploads_are_invalidated_by_a_panel_scale_change() {
-            let output = |place| Output::new(place, 1920, 1080, DXGI_FORMAT_R8G8B8A8_UNORM, None);
+            let output = |place| Output::new(place, 1920, 1080, DXGI_FORMAT_R8G8B8A8_UNORM);
             let original = PLACES.map(output);
             assert_eq!(panel_scale(), 100);
             for (asked, kept) in [(50, 75), (75, 75), (125, 125), (200, 200), (900, 200), (100, 100)] {
@@ -1105,45 +1098,11 @@ mod copy {
         }
 
         #[test]
-        fn paper_white_rekeys_all_hdr10_panels_only() {
-            for place in PLACES {
-                let output = |format, white| Output::new(place, 1920, 1080, format, white);
-                let hdr = |white| output(DXGI_FORMAT_R10G10B10A2_UNORM, white);
-                let old = hdr(Some(150.0));
-                let new = hdr(Some(203.0));
-                assert_ne!(old, new);
-                assert_eq!(old.pq_white, Some(150.0f32.to_bits()));
-                assert_eq!(new.pq_white, Some(203.0f32.to_bits()));
-                assert_eq!(hdr(None).pq_white, None);
-                for format in [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT] {
-                    assert_eq!(output(format, Some(203.0)).pq_white, None);
-                }
-            }
-        }
-
-        #[test]
-        fn delayed_corner_upload_uses_the_captured_white() {
-            let picture = Picture { width: 1, height: 1, pixels: vec![[255; 3]] };
-            let snapshot = |white| Output::new(Place::Corner, 1920, 1080, DXGI_FORMAT_R10G10B10A2_UNORM, white);
-            let old = snapshot(Some(150.0));
-            let new = snapshot(Some(203.0));
-            let pixel = |output: Output| {
-                let mut word = 0u32;
-                // SAFETY: the single pixel occupies the entire four-byte destination.
-                unsafe { encode(&picture, Texel::Rgb10a2, std::ptr::from_mut(&mut word).cast(), 4, output.pq_white) };
-                word
-            };
-            assert_eq!(pixel(new), crate::hdr::pq_word([255; 3], 203.0));
-            assert_eq!(pixel(old), crate::hdr::pq_word([255; 3], 150.0));
-            assert_eq!(pixel(snapshot(None)), u32::MAX);
-        }
-
-        #[test]
         fn large_panels_fit_both_axes_down_to_the_glyph_floor() {
             let row = Row { spans: vec![Span { column: 0, text: "x".repeat(30), tone: Tone::Text }], band: Band::Plain };
             let panel = Panel { columns: 30, rows: vec![row; 40] };
             let fit = |width, height, dpi, panel_percent| {
-                let output = Output { width, height, format: DXGI_FORMAT_R8G8B8A8_UNORM, panel_percent, pq_white: None };
+                let output = Output { width, height, format: DXGI_FORMAT_R8G8B8A8_UNORM, panel_percent };
                 fit_corner(&panel, output, dpi, height)
             };
             for scale in [0.5, 0.5625, 0.75, 0.9375, 1.125, 1.5] {

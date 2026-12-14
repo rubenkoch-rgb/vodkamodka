@@ -16,7 +16,7 @@ use crate::object::{
     guid,
 };
 
-mod placedrt;
+mod texture_at_cache;
 
 /// The interfaces every device child also answers for.
 pub(crate) const PAGEABLE_IIDS: [Iid; 3] = [
@@ -1562,13 +1562,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     let layout = crate::barriers::made_in(r.host.layout, r.desc.flags & 6 == 6);
     // A title's object at an address may be a member of the alias
     // pool, placed in its heap (`crate::poolheap`).
-    let placed_view = r.host.placed.load(Relaxed);
     let at = match r.backing {
-        Backing::Address(at) if !placed_view => at as usize,
+        Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
         _ => 0,
     };
-    let target_object = !placed_view && !matches!(r.backing, Backing::Handle(_));
-    let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at, None, target_object) else {
+    let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at, None) else {
         r.host.refused.store(true, Relaxed);
         return None;
     };
@@ -2244,8 +2242,7 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
 /// memory is the layer's own, placed in a heap in legacy state `state`.
 /// `at`: the address of a title's object at an address (0: none): one in
 /// the alias pool is placed in the pool's heap where its host copies share
-/// memory (`crate::poolheap`). Only ordinary title objects (`target_object`)
-/// outside those placements may try the optional private color-target heap.
+/// memory (`crate::poolheap`), else and otherwise committed.
 fn host_texture(
     desc: &ResourceDesc,
     state: u32,
@@ -2253,7 +2250,6 @@ fn host_texture(
     title: Option<&[u32]>,
     at: usize,
     placed_bytes: Option<&mut u64>,
-    target_object: bool,
 ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>)> {
     // (The description it is made with: [`host_desc`].)
     use windows::Win32::Graphics::Direct3D12::*;
@@ -2336,18 +2332,6 @@ fn host_texture(
     };
     let pooled = std::cell::Cell::new(false);
     let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
-    // Try once, before the existing committed path and its format retries.
-    // An alias-pool placement, even a refused one, keeps its old fallback.
-    if target_object && in_pool.is_none() && d.flags & TARGET != 0 && placedrt::enabled()
-        && let Some(t) = placedrt::make(
-            device, &plain, &desc1, state,
-            clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()), &casts,
-        )
-    {
-        name(&t, !casts.is_empty());
-        crate::host::note_texture(what, &t);
-        return Some((t, casts.into_boxed_slice()));
-    }
     // A read-only texture (no target, depth or unordered flag) is created
     // not resident and handed to the paging queue, the host queues waiting
     // for it (`crate::residency`, `LARP_ASYNC_RESIDENT`): its creation then
@@ -2568,20 +2552,6 @@ fn hand_out_resource(
         crate::shadow::register(at, resource.data() as u64, desc.width);
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
-}
-
-/// A one-pixel floating point exposure target, backed for the duration of
-/// the readback test. Dropping the resource also unregisters its buffer.
-#[cfg(test)]
-pub(crate) fn with_test_exposure_target(check: impl FnOnce(This)) {
-    let desc = ResourceDesc {
-        dimension: 3, alignment: 0, width: 1, height: 1, depth_or_array_size: 1,
-        mip_levels: 1, format: 41, sample_count: 1, sample_quality: 0, layout: 0, flags: 1,
-    };
-    let heap = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 1, visible_nodes: 1 };
-    let mut memory = vec![0u8; KIB_64 as usize];
-    let texture = new_resource(desc, heap, 0, Backing::Address(memory.as_mut_ptr()), 0, std::ptr::null(), &[]);
-    check(std::ptr::from_ref::<Resource>(&texture).cast());
 }
 
 /// A resource of the layer's, not yet in any table and not handed out.
@@ -3102,17 +3072,23 @@ pub(crate) enum ObjectAt {
 }
 
 /// `desc` (resource description words, of a texture of `mips` levels)
-/// with its levels from `first` on as the whole texture: width and height
-/// halved `first` times (at least 1), `first` fewer levels.
+/// with its levels from `first` on as the whole texture. Each spatial
+/// extent halves down to 1. Array layers (including cube faces) stay fixed.
 pub(crate) fn placed_desc_from(desc: &[u32; 14], first: u32, mips: u32) -> [u32; 14] {
-    // SAFETY: 56 bytes in the description's layout.
-    let mut d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    d.width = (d.width >> first.min(63)).max(1);
-    d.height = (d.height >> first.min(31)).max(1);
-    d.mip_levels = mips.saturating_sub(first).clamp(1, u32::from(u16::MAX)) as u16;
-    let mut out = [0u32; 14];
-    // SAFETY: as above, into 56 bytes.
-    unsafe { out.as_mut_ptr().cast::<ResourceDesc>().write_unaligned(d) };
+    // Keep the other words intact, including ResourceDesc's padding. Word 7
+    // packs DepthOrArraySize below MipLevels.
+    let mut out = *desc;
+    let width = u64::from(desc[4]) | (u64::from(desc[5]) << 32);
+    let width = (width >> first.min(63)).max(1);
+    out[4] = width as u32;
+    out[5] = (width >> 32) as u32;
+    out[6] = (desc[6] >> first.min(31)).max(1);
+    let mut depth_or_array = desc[7] & 0xffff;
+    if desc[0] == TEXTURE_3D {
+        depth_or_array = (depth_or_array >> first.min(31)).max(1);
+    }
+    let levels = mips.saturating_sub(first).clamp(1, u32::from(u16::MAX));
+    out[7] = depth_or_array | (levels << 16);
     out
 }
 
@@ -3151,7 +3127,7 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<(windows::Win32::G
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     let mut bytes = 0;
-    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0, Some(&mut bytes), false).map(|(t, _)| (t, bytes))
+    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0, Some(&mut bytes)).map(|(t, _)| (t, bytes))
 }
 
 /// Textures the title placed in its own memory and views without a
@@ -3251,10 +3227,8 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     #[cfg(feature = "diagnostics")]
     let raw = *desc;
     let key = placed_desc_key(desc);
-    let desc = &key;
-    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
-    // the log: `placed_filler_twins`).
+    // the log: `placed_filler_twins`). Count even on a thread-local hit.
     #[cfg(feature = "diagnostics")]
     if raw != key {
         let mut seen = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
@@ -3270,6 +3244,17 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
             }
         }
     }
+    if texture_at_cache::enabled() {
+        texture_at_cache::lookup(address, &key, texture_at_table)
+    } else {
+        texture_at_table(address, &key)
+    }
+}
+
+/// Look up or create the placed resource under the shared table's lock.
+/// The description has already been canonicalized by [`placed_desc_key`].
+fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
+    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(&r) = map.get(&(address, *desc)) {
         return Some(r as This);
     }
@@ -3533,3 +3518,110 @@ static RESOURCE_FUNCTIONS: Table<32> = {
     f[14] = heap_properties as *const (); // 0x70
     Table(f)
 };
+
+#[cfg(test)]
+mod placed_mip_tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    fn volume(width: u32, height: u32, depth: u32) -> [u32; 14] {
+        // RGBA8, implicit full chain, SW_64KB_S.
+        [
+            TEXTURE_3D, 0, 0, 0, width, 0, height, depth, 28, 1, 0, 0x109, 0, 0,
+        ]
+    }
+
+    fn streamed(key: &[u32; 14], first: u32) -> D3D12_RESOURCE_DESC {
+        let shape = crate::texevents::handle_shape(key, first).unwrap();
+        let (base, held) = shape.levels();
+        assert_eq!((base, held), (first, first));
+        let words = placed_desc_from(key, base, shape.layout().desc.mips);
+        placed_host_desc(&words).unwrap()
+    }
+
+    #[test]
+    fn volume_upload_fills_exactly_the_rebased_depth() {
+        let key = volume(64, 64, 32);
+        let layout = placed_layout(&key).unwrap();
+        let host = streamed(&key, 1);
+        assert_eq!(host.Dimension, D3D12_RESOURCE_DIMENSION_TEXTURE3D);
+        assert_eq!((host.Width, host.Height), (32, 32));
+        assert_eq!((host.DepthOrArraySize, host.MipLevels), (16, 6));
+
+        // The read still holds the full tiled image. Mark the first texel
+        // in each source slice and detile into a simulated host footprint.
+        let mut tiled = vec![0; layout.size as usize];
+        for z in 0..layout.subresource_depth(1) {
+            tiled[layout.offset(1, 0, 0, z).unwrap() as usize] = (z + 1) as u8;
+        }
+        let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 0,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: host.Format,
+                Width: host.Width as u32,
+                Height: host.Height,
+                Depth: u32::from(host.DepthOrArraySize),
+                RowPitch: 256,
+            },
+        };
+        let part = crate::texture::Part {
+            mip: 1,
+            slice: 0,
+            footprint,
+            rows: host.Height,
+        };
+        let stride = 256 * host.Height as usize;
+        let mut upload = vec![0; stride * usize::from(host.DepthOrArraySize)];
+        assert!(crate::texture::detile_into(
+            &layout,
+            &tiled,
+            upload.as_mut_ptr(),
+            &[part]
+        ));
+        for (z, slice) in upload.chunks_exact(stride).enumerate() {
+            assert_eq!(slice[0], (z + 1) as u8);
+        }
+    }
+
+    #[test]
+    fn retained_volume_levels_match_in_both_streaming_directions() {
+        for key in [volume(61, 53, 31), volume(4, 4, 64), volume(64, 32, 3)] {
+            let layout = placed_layout(&key).unwrap();
+            let mips = layout.desc.mips;
+            let extent = |host: &D3D12_RESOURCE_DESC, level: u32| {
+                (
+                    (host.Width >> level).max(1),
+                    (host.Height >> level).max(1),
+                    (u32::from(host.DepthOrArraySize) >> level).max(1),
+                )
+            };
+            for (before, after) in [(0, 1), (1, 3), (3, 1), (1, 0), (0, mips - 1)] {
+                let from = streamed(&key, before);
+                let to = streamed(&key, after);
+                assert_eq!(u32::from(to.MipLevels), mips - after);
+                for level in before.max(after)..mips {
+                    let mip = &layout.mips[level as usize];
+                    let expected = (u64::from(mip.width), mip.height, mip.depth);
+                    assert_eq!(extent(&from, level - before), expected);
+                    assert_eq!(extent(&to, level - after), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_full_chain_and_array_layers_survive_rebasing() {
+        for (dimension, height, layers) in [(2, 1, 7), (3, 32, 12), (TEXTURE_3D, 32, 15)] {
+            let packed = (7 << 16) | layers;
+            let key = [dimension, 0, 0, 0, 64, 0, height, packed, 28, 1, 0, 1, 0, 0];
+            assert_eq!(placed_desc_from(&key, 0, 7), key);
+            let host = streamed(&key, 3);
+            let expected = if dimension == TEXTURE_3D { 1 } else { layers };
+            assert_eq!(u32::from(host.DepthOrArraySize), expected);
+            assert_eq!(
+                (host.Width, host.Height, host.MipLevels),
+                (8, (height >> 3).max(1), 4)
+            );
+        }
+    }
+}

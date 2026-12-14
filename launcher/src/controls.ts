@@ -92,12 +92,6 @@ export const launchFields: LaunchFieldMeta[] = [
     ],
   },
   {
-    key: 'frameGenerationUi',
-    label: 'DLSS-G HUD and subtitles (experimental)',
-    description: 'Composites supported UI separately. For 4K, select DLSS as the frame generator and enable it before launch. Allow about 72 MiB extra VRAM at 4K plus SDK copies.',
-    control: 'toggle',
-  },
-  {
     key: 'useMfgUnlocker',
     label: 'Frame generation unlocker',
     description: 'Enables DLSS frame generation on RTX 20, 30 and 40 series cards.',
@@ -224,19 +218,6 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
-    key: 'anisotropy',
-    label: 'Minimum anisotropic filtering',
-    description: 'May sharpen tiled textures with mipmaps at shallow viewing angles and increase GPU time. Higher game settings stay in effect. Default keeps LARP_ANISOTROPY.',
-    control: 'select',
-    choices: [['default', 'Default'], ['2', '2×'], ['4', '4×'], ['8', '8×'], ['16', '16×']],
-  },
-  {
-    key: 'waterResolve',
-    label: 'Water reflection fix (experimental)',
-    description: 'Try this if shoreline reflections disappear with Ultra global illumination. Applies to the next shader preparation and game launch. Off keeps any LARP_WATER_RESOLVE override.',
-    control: 'toggle',
-  },
-  {
     key: 'asyncCompute',
     label: 'Async Compute Queue',
     description: 'Can improve smoothness. Turn off if your graphics driver crashes.',
@@ -248,15 +229,6 @@ export const launchFields: LaunchFieldMeta[] = [
     description: 'Full prepares the most before play. Balanced uses your play history. Fast saves time but may cause more stutter in new areas.',
     control: 'select',
     choices: [['full', 'Full'], ['balanced', 'Balanced'], ['fast', 'Fast']],
-  },
-  {
-    key: 'shaderWorkers',
-    label: 'Shader and pipeline threads',
-    description: 'Limit CPU threads for shader preparation and game startup to 1–8. Leave blank for Auto. Low memory may reduce the count.',
-    control: 'integer',
-    min: 1,
-    max: 8,
-    placeholder: 'Auto',
   },
   {
     key: 'gpuCrashDiagnostics',
@@ -300,17 +272,11 @@ export const launchFields: LaunchFieldMeta[] = [
     ],
   },
   {
-    key: 'autoMipBias',
-    label: 'Automatic mip bias (auto-soft)',
-    description: 'Uses the upscaling ratio in place of the saved launcher value. Adds to the game’s mip bias and may increase shimmer.',
-    control: 'toggle',
-  },
-  {
     key: 'mipBias',
     label: 'Texture Mip Bias',
     description: 'Lower values sharpen textures but may cause shimmer.',
     control: 'decimal',
-    placeholder: 'Default',
+    placeholder: 'Auto',
   },
   {
     key: 'streamBudget',
@@ -409,6 +375,13 @@ export const autoCenterOptions: SegmentedOption[] = [
   { value: 'on', label: 'Stock' },
 ]
 
+// This changes how on-foot bindings are interpreted. It has no key capture.
+export const autoPadLayoutControl = {
+  key: 'autoPadLayout',
+  label: 'Automatic controller layout',
+  description: 'Match on-foot keyboard controls to the in-game controller layout. Turn off to use your button bindings directly.',
+} as const
+
 export const keybindGroups: KeybindGroupMeta[] = [
   {
     title: 'Native PC Actions',
@@ -487,15 +460,12 @@ export const graphicsTabFields: string[] = [
   'console',
   'display_mode',
   'hdr',
-  'hdr_paper_white',
   'resolution',
   'ultrawide',
   'allowTearing',
   'vsync',
   'frame_rate',
   'texture_detail',
-  'anisotropy',
-  'waterResolve',
   'gamma',
   'first_person',
   'first_person_fov',
@@ -528,7 +498,6 @@ export const upscalingTabFields: string[] = [
   'upscaler_sharpening',
   'frame_generation',
   'frame_generator',
-  'frameGenerationUi',
   'useMfgUnlocker',
   'reflex',
 ]
@@ -544,11 +513,9 @@ export const advancedEngineFields: string[] = [
   'upscaler_sharpener',
   'asyncCompute',
   'prepareMode',
-  'shaderWorkers',
   'lazyPipelines',
   'gpuCrashDiagnostics',
   'subrenderWorkers',
-  'autoMipBias',
   'mipBias',
   'streamBudget',
   'cardBudget',
@@ -568,7 +535,7 @@ export const friendlyDescriptions: Record<string, string> = {
   display_mode: 'Press Alt+Enter to switch between windowed and borderless.',
   hdr: 'Turn on HDR in Windows first. Restart the game to apply.',
   resolution: 'Higher resolutions look sharper and use more video memory.',
-  frame_rate: 'Caps rendered FPS before frame generation.',
+  frame_rate: 'Limits FPS for steadier motion.',
   upscaler: 'Boosts FPS by rendering fewer pixels.',
   upscaler_mode: 'Choose Quality for detail, Performance for speed or DLAA for native resolution.',
   ray_reconstruction: 'Uses DLSS to reduce noise in reflections and lighting.',
@@ -749,7 +716,7 @@ export const icons = {
 // verified memory budgets for the output that the game actually creates.
 const seriesSNative = new Set(['1280x720', '1280x800', '1664x936', '1680x1050', '1920x1080', '1920x1200', '2560x1440'])
 
-export function outputSize(profile: string, resolution: string): string {
+function outputSize(profile: string, resolution: string): string {
   if (resolution !== 'default') return resolution
   return profile === 'series-s' ? '1920x1080' : '3840x2160'
 }
@@ -758,11 +725,6 @@ export function allowsNative(profile: string, resolution: string, upscaler: stri
   if (profile !== 'series-s') return true
   return nvidia && (upscaler === 'dlss' || upscaler === 'default')
     && seriesSNative.has(outputSize(profile, resolution))
-}
-
-export function lowVramDlaa(vramBytes: number | null | undefined, nvidia: boolean, upscaler: string, mode: string): boolean {
-  return vramBytes != null && vramBytes > 0 && vramBytes <= 8 * 2 ** 30
-    && nvidia && (upscaler === 'dlss' || upscaler === 'default') && mode === 'native'
 }
 
 const renderScales = new Map([
@@ -777,7 +739,7 @@ export function renderDimensions(profile: string, resolution: string, mode: stri
   const effective = mode === 'native' && !allowsNative(profile, resolution, upscaler, nvidia) ? 'quality' : mode
   const scale = renderScales.get(effective)
   if (!scale || !/^\d+x\d+$/.test(output) || !['dlss', 'fsr', 'xess'].includes(backend)) return ''
-  const unit = (backend === 'dlss' || backend === 'fsr') && scale === 1 ? 1 : 16
+  const unit = backend === 'dlss' && scale === 1 ? 1 : 16
   return output.split('x').map(Number).map(side =>
     Math.max(1, Math.min(Math.floor(side / unit), Math.round(side * Math.fround(scale) / unit))) * unit
   ).join('×')

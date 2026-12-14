@@ -8,7 +8,7 @@ use crate::emit::validator::Validator;
 use crate::ir;
 use crate::native::{HwStage, StageIo};
 
-// Evaluate the short, straight-line expressions emitted by the two helpers
+// Evaluate the short, straight-line expressions emitted by the helpers
 // below. LLVM operand IDs count back from the next value. Keep raw bits so
 // sign, NaN payload and the two zeros are observable without a GPU.
 fn scalar_bits(build: impl FnOnce(&mut super::Shader, usize) -> super::V) -> u32 {
@@ -33,9 +33,12 @@ fn scalar_bits(build: impl FnOnce(&mut super::Shader, usize) -> super::V) -> u32
             }
             (12, 2) if ops[2] == super::Bin::Sub as u64 => (f(0) - f(1)).to_bits(),
             (12, 2) if ops[2] == super::Bin::Add as u64 => (f(0) + f(1)).to_bits(),
+            (12, 2) if ops[2] == super::Bin::And as u64 => read(0) & read(1),
             (12, 3) if ops[2] == super::Cast::Bitcast as u64 => read(0),
             (12, 28) if ops[2] == u64::from(super::pred::OLE) => u32::from(f(0) <= f(1)),
             (12, 28) if ops[2] == u64::from(super::pred::OGE) => u32::from(f(0) >= f(1)),
+            (12, 28) if ops[2] == u64::from(super::pred::NE) => u32::from(read(0) != read(1)),
+            (12, 28) if ops[2] == u64::from(super::pred::EQ) => u32::from(read(0) == read(1)),
             (12, 29) => read(usize::from(read(2) == 0)),
             (12, 34) if read(4) == 27 => f(5).floor().to_bits(),
             (12, 10) => return,
@@ -48,6 +51,84 @@ fn scalar_bits(build: impl FnOnce(&mut super::Shader, usize) -> super::V) -> u32
         super::V::Inst(i) => values[constants + i as usize],
         super::V::Const(i) => values[i as usize],
         _ => unreachable!(),
+    }
+}
+
+#[test]
+fn water_fallback_uses_the_guided_taps_ray_flag() {
+    for (id, accepted) in [
+        (0, 1),
+        (0x1fff_ffff, 1),
+        (0x2000_0000, 0),
+        (0x2000_0001, 0),
+        (0xdfff_ffff, 1),
+        (0xffff_ffff, 0),
+    ] {
+        let actual = scalar_bits(|s, c| {
+            let id = s.m.i32(id);
+            super::water_ray_accepted(s, c, id)
+        });
+        assert_eq!(actual, accepted, "ray ID {id:#x}");
+    }
+}
+
+#[test]
+fn heap_load_kind_guards_raw_and_constant_reads_on_radeon() {
+    use crate::emit::{SLOT_STRIDE_CBV, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS};
+    for (amd, word, expected) in [
+        (true, 0, (0, 0)),
+        (true, SLOT_STRIDE_CBV, (0, 1)),
+        (true, 1, (1, 0)),
+        (true, 2048, (1, 0)),
+        (true, VIEW_INTEGER | VIEW_SIGNED | 4, (1, 0)),
+        (false, 0, (0, 1)),
+        (false, 16, (1, 0)),
+    ] {
+        let evaluate = |cbv: bool| {
+            scalar_bits(|s, c| {
+                let word = s.m.i32(word);
+                let mask = s.m.i32(VIEW_STRIDE_BITS);
+                let stride = s.m.bin(c, super::Bin::And, word, mask);
+                let (raw, marker) = super::heap_load_kind(s, c, stride, amd);
+                if cbv {
+                    s.m.cmp(c, super::pred::EQ, stride, marker)
+                } else {
+                    raw
+                }
+            })
+        };
+        assert_eq!((evaluate(false), evaluate(true)), expected, "amd={amd}, word={word:#x}");
+    }
+}
+
+#[test]
+fn explicit_format_buffer_loads_use_the_raw_heap_guard() {
+    use crate::emit::SLOT_STRIDE_CBV;
+    // GFX10 format 1 is R8_UNORM. A four-channel read also synthesizes
+    // alpha, so the guard must cover conversion as well as the raw read.
+    assert!(super::raw_buffer_handle(true, Some(1)));
+    assert!(super::raw_buffer_handle(false, None));
+    assert!(!super::raw_buffer_handle(true, None));
+
+    for (stride, active, expected) in [
+        (0, None, 0),
+        (SLOT_STRIDE_CBV, None, 0),
+        (1, None, 1),
+        (4, Some(false), 0),
+        (4, Some(true), 1),
+        (0, Some(true), 0),
+        (SLOT_STRIDE_CBV, Some(true), 0),
+    ] {
+        let actual = scalar_bits(|s, c| {
+            let stride = s.m.i32(stride);
+            let active = active.map(|enabled| {
+                let flag = s.m.i32(u32::from(enabled));
+                let zero = s.m.i32(0);
+                s.m.cmp(c, super::pred::NE, flag, zero)
+            });
+            super::raw_heap_load_guard(s, c, stride, active)
+        });
+        assert_eq!(actual, expected, "stride={stride}, active={active:?}");
     }
 }
 
@@ -101,12 +182,13 @@ fn round_rpi_handles_both_sides_of_ties_and_large_odd_integers() {
 
 #[test]
 fn move_and_select_modifiers_match_integer_masks() {
-    // v_mov_b32 v0, -abs(v1) sets the sign bit in a single integer OR.
+    // v_mov_b32 v0, -abs(v1) must clear the sign before flipping it.
     let [lo, hi] = vop3(0x181, 0, 257, 0, 0);
     let mov = emit_image_load_cs(&[lo | 1 << 8, hi | 1 << 29]);
-    let [o0, o1] = vop3(0x11c, 0, 257, 255, 0);
-    let signed = emit_image_load_cs(&[o0, o1, 0x8000_0000]);
-    assert!(mov == signed, "negative absolute value differs from setting the sign bit");
+    let [a0, a1] = vop3(0x11b, 6, 257, 255, 0);
+    let [x0, x1] = vop3(0x11d, 0, 262, 255, 0);
+    let masks = emit_image_load_cs(&[a0, a1, 0x7fff_ffff, x0, x1, 0x8000_0000]);
+    assert!(mov == masks, "modified move differs from AND then XOR");
 
     // v_cndmask_b32 v0, -v1, abs(v2), vcc. The mask is a separate operand.
     let cmp = 0x7c00_0000 | 0xc2 << 17 | 3 << 9 | 128;
@@ -150,6 +232,7 @@ fn modifiers_follow_sdwa_and_dpp_and_keep_output_clamp() {
     assert!(dxil_names(&clamped).iter().any(|n| n == "dx.op.unary.f32"));
 }
 
+// hodenbaer's cube-gradient regression from #1498 (8ebc2323).
 #[test]
 fn cube_gradient_sampling_clamps_the_level_only_for_image_sample_d_cl() {
     // Track the explicit LOD operand of SampleLevel through the generated DXIL.
@@ -281,110 +364,4 @@ fn array_lod_reads_only_spatial_vgprs() {
             v.validate(&mut dxil).expect("array LOD DXIL");
         }
     }
-}
-
-// 2D and 2D-array samples with an immediate sampler and a UAV sink. Keep
-// the array slice and explicit level recognisable through constant folding.
-fn shadow_sample(listed: bool, op: u32, dim: u32, unorm: bool, w0: u32, w2: u32) -> Vec<u8> {
-    use crate::emit::by_hash::{Lowering, enter_lowering};
-
-    let _lowering = enter_lowering(Lowering { rounded_points: listed, ..Lowering::default() });
-    let mut body = Vec::new();
-    for (reg, word) in [(12, w0), (13, 0x00ff_f000), (14, w2), (15, 0)] {
-        body.extend([s_mov_b32(reg, 255), word]);
-    }
-    if dim == 5 {
-        body.extend([vop1(1, 3, 255), 2.0f32.to_bits(), vop1(1, 4, 255), 3.25f32.to_bits()]);
-    }
-    body.extend([
-        0x3c << 26 | op << 18 | u32::from(unorm) << 12 | 1 << 8 | dim << 3,
-        3 << 21 | 4 << 16 | 1,
-    ]);
-    let native = image_program(&body);
-    let p = ir::build(&native.code, false, native.vgprs).unwrap();
-    emit_program(&native, &p)
-}
-
-#[test]
-fn shadow_rounding_requires_normalized_point_samples_at_an_explicit_level() {
-    let clamp = 2 | 2 << 3 | 2 << 6;
-    let point = 1 << 26;
-    // image_sample_l v0, v[1:3], s[16:23], s[12:15] dmask:0x1
-    for (op, unorm, w0, w2, moves) in [
-        (0x24, false, clamp, point, true),
-        (0x24, false, clamp, 0, true), // mip filtering disabled
-        (0x24, false, clamp | 1 << 27, point, false),
-        (0x24, false, clamp, point | 1 << 20, false),
-        (0x24, false, clamp, point | 1 << 22, false),
-        (0x24, false, clamp, 2 << 26, false),
-        (0x24, true, clamp, point, false),
-        (0x27, false, clamp, point, false), // image_sample_lz
-    ] {
-        let dxil = |on| shadow_sample(on, op, 1, unorm, w0, w2);
-        let stock = dxil(false);
-        let rounded = dxil(true);
-        assert_eq!(rounded != stock, moves, "op={op:#x} unorm={unorm} {w0:#x} {w2:#x}");
-        if moves {
-            let sizes = |code| dxil_names(code).iter().any(|n| n == "dx.op.getDimensions");
-            assert!(!sizes(&stock) && sizes(&rounded));
-        }
-    }
-}
-
-#[test]
-fn shadow_rounding_uses_each_mip_axis_and_preserves_layer_and_lod() {
-    #[derive(Clone, Copy, PartialEq, Debug)]
-    enum Value {
-        Other,
-        Bits(u64),
-        BoundedMip,
-        Size,
-        Axis(u64),
-        Step(u64),
-        Shifted(u64),
-    }
-    use Value::*;
-    let dxil = shadow_sample(true, 0x24, 5, false, 2 | 2 << 3 | 2 << 6, 1 << 26);
-    let mut values = Vec::new();
-    let mut sampled = None;
-    dxil_records(&dxil, |block, code, ops| {
-        if sampled.is_some() {
-            return;
-        }
-        let read = |i: usize| values[values.len() - ops[i] as usize];
-        let value = match (block, code) {
-            (11, 4) => Bits(ops[0] >> 1),
-            (11, 6) => Bits(ops[0]),
-            (11, 3 | 7) => Other,
-            (12, 1 | 10 | 11) => return,
-            (12, 34) => match read(4) {
-                Bits(40) => BoundedMip, // UMin with the last level of the view
-                Bits(72) if read(6) == BoundedMip => Size,
-                Bits(39) => match (read(5), read(6)) {
-                    (Axis(k), Bits(1)) | (Bits(1), Axis(k)) => Axis(k),
-                    _ => Other,
-                },
-                Bits(62) => {
-                    sampled = Some([read(7), read(8), read(9), read(ops.len() - 1)]);
-                    return;
-                }
-                _ => Other,
-            },
-            (12, 26) if read(0) == Size => Axis(ops[1]),
-            (12, 3) => read(0),
-            (12, 2) if ops[2] == super::Bin::SDiv as u64 => match (read(0), read(1)) {
-                (Bits(step), Axis(k)) if step == u64::from((1.0f32 / 512.0).to_bits()) => Step(k),
-                _ => Other,
-            },
-            (12, 2) if ops[2] == super::Bin::Add as u64 => match (read(0), read(1)) {
-                (Step(k), _) | (_, Step(k)) => Shifted(k),
-                _ => Other,
-            },
-            (12, _) => Other,
-            _ => return,
-        };
-        values.push(value);
-    });
-    let bits = |v: f32| Bits(u64::from(v.to_bits()));
-    assert_eq!(sampled, Some([Shifted(0), Shifted(1), bits(2.0), bits(3.25)]));
 }

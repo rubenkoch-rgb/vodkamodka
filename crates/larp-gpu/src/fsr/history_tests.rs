@@ -43,16 +43,11 @@ fn only_a_successful_dispatch_consumes_a_gap() {
 }
 
 #[test]
-fn a_rejected_explicit_reset_survives_more_skips_until_one_success() {
-    let upscaler = runtime();
-    assert!(!step(&upscaler, false, ffx::OK));
-    // The title requests a reset only once, on the failing camera cut.
-    assert!(step(&upscaler, true, ffx::ERROR));
-    assert!(step(&upscaler, false, ffx::ERROR));
-    upscaler.missed();
-    upscaler.missed();
-    assert!(step(&upscaler, false, ffx::OK));
-    assert!(!step(&upscaler, false, ffx::OK));
+fn a_failed_title_reset_is_retried_on_the_next_success() {
+    let ctx = runtime();
+    assert!(step(&ctx, true, ffx::ERROR));
+    assert!(step(&ctx, false, ffx::OK));
+    assert!(!step(&ctx, false, ffx::OK));
 }
 
 #[test]
@@ -246,8 +241,10 @@ fn native_aa_recovers_from_a_missed_dispatch() {
     let recovered = run(true, false);
     let reference = run(false, true);
     let changed = |a: &[[u8; 3]], b: &[[u8; 3]]| a.iter().zip(b).filter(|(x, y)| x != y).count();
+    let mut discriminated = false;
     for n in 0..4 {
         let before = changed(&baseline[n], &reference[n]);
+        discriminated |= n >= 2 && before > 0;
         let after = changed(&recovered[n], &reference[n]);
         println!(
             "frame {n}, RGB pixels differing from explicit reset: before {before}, after {after}"
@@ -256,4 +253,5 @@ fn native_aa_recovers_from_a_missed_dispatch() {
         let rgb = recovered[n][96 * 320 + 160];
         assert!(rgb[if n < 2 { 2 } else { 0 }] > rgb[if n < 2 { 0 } else { 2 }]);
     }
+    assert!(discriminated, "control run did not exercise temporal history");
 }

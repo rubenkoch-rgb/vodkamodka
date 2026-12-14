@@ -460,29 +460,16 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
     Some(around(texture, [0, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE))
 }
 
-/// Empty brackets need neither a query nor a Barrier call. Keep a standalone
-/// list's queried interface alive through the call, or borrow the host's.
-#[inline]
-fn record_texture_batch<L: std::borrow::Borrow<ID3D12GraphicsCommandList7>>(
-    barriers: &[Texture],
-    list7: impl FnOnce() -> L,
-) {
-    if !barriers.is_empty() {
-        record(list7().borrow(), &[], barriers);
-    }
-}
-
-/// A standalone list, with no cached barrier interface.
+/// One `Barrier` call of the texture barriers `barriers` into `list`, a
+/// list of the layer's own (nothing for none).
 pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Texture]) {
-    record_texture_batch(barriers, || {
-        list.cast::<ID3D12GraphicsCommandList7>()
-            .unwrap_or_else(|e| crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")))
-    });
-}
-
-/// HostList construction already obtained List7 for this command list.
-pub(crate) fn record_host_textures(list: &HostList, barriers: &[Texture]) {
-    record_texture_batch(barriers, || &list.list7);
+    if barriers.is_empty() {
+        return;
+    }
+    match list.cast::<ID3D12GraphicsCommandList7>() {
+        Ok(list7) => record(&list7, &[], barriers),
+        Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
+    }
 }
 
 /// The barriers that take the whole of a depth texture from the common
@@ -892,12 +879,12 @@ fn sync_covers(a: u32, b: u32) -> bool {
 /// the set of all write accesses, and as `AccessAfter` the data must be
 /// available for any layout-compatible access (Microsoft's spec), so it
 /// covers any specific access -- but never `NO_ACCESS`, which means no
-/// access at all and is covered only by itself. Otherwise coverage is
-/// bitwise: every bit of `b` set in `a`.
+/// access at all and is covered only by itself. Only `COMMON` covers
+/// `COMMON`, whose zero value would pass every bitwise subset test.
 fn access_covers(a: u32, b: u32) -> bool {
     a == b
         || (a == ACCESS_COMMON && b != ACCESS_NO_ACCESS)
-        || (a != ACCESS_NO_ACCESS && b != ACCESS_NO_ACCESS && a & b == b)
+        || (a != ACCESS_NO_ACCESS && b != ACCESS_NO_ACCESS && b != ACCESS_COMMON && a & b == b)
 }
 
 /// The union of two access masks for a merged barrier, or `None` when
@@ -2153,11 +2140,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn empty_texture_brackets_do_not_request_a_command_list_interface() {
-        record_texture_batch(&[], || -> ID3D12GraphicsCommandList7 { panic!("unexpected List7 query") });
-    }
-
-    #[test]
     fn only_discard_or_undefined_layout_invalidates_twin_contents_at_a_barrier() {
         let barrier = Texture {
             sync: [SYNC_ALL; 2],
@@ -2252,6 +2234,8 @@ mod tests {
         assert!(!access_covers(ACCESS_UNORDERED_ACCESS, ACCESS_NO_ACCESS));
         assert!(access_covers(ACCESS_NO_ACCESS, ACCESS_NO_ACCESS));
         assert!(!access_covers(ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS));
+        assert!(!access_covers(ACCESS_SHADER_RESOURCE, ACCESS_COMMON));
+        assert!(access_covers(ACCESS_COMMON, ACCESS_COMMON));
         // NO_ACCESS never merges; COMMON absorbs a specific access.
         assert_eq!(merge_access(ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE), None);
         assert_eq!(merge_access(ACCESS_SHADER_RESOURCE, ACCESS_NO_ACCESS), None);
@@ -2309,6 +2293,15 @@ mod tests {
         let mut via_common = vec![specific, common];
         dedup_globals_with(&mut via_common, true);
         assert_eq!(via_common, vec![common]);
+
+        // The wider sync alone cannot cover COMMON with a specific access.
+        let shading = Global { sync: [SYNC_ALL_SHADING; 2], access: [ACCESS_SHADER_RESOURCE; 2] };
+        let compute = Global { sync: [SYNC_COMPUTE_SHADING; 2], access: [ACCESS_COMMON; 2] };
+        for order in [[shading, compute], [compute, shading]] {
+            let mut kept = order.to_vec();
+            dedup_globals_with(&mut kept, true);
+            assert_eq!(kept, order);
+        }
 
         // Coverage must hold on BOTH sync and BOTH access slots: a broader
         // SyncBefore alone does not drop the narrower entry.

@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Target, When, size, size_of};
 
+pub(crate) use menu::{BACK_PADS, BackPads, PAD_BACK, SCRIPT_BACK, input_with_pad_ids};
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input,
     input_with_keys,
@@ -61,10 +62,6 @@ struct Opt {
 }
 
 impl Opt {
-    fn env_name(&self) -> Option<&'static str> {
-        env_name(self.def)
-    }
-
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
         self.env
@@ -91,7 +88,6 @@ impl Opt {
         match pick {
             None if self.def.target == Target::FirstPersonFov => "Game default".to_owned(),
             Some(i) if self.def.target == Target::FirstPersonFov => format!("{} deg", self.def.choices[i].text),
-            Some(i) if self.def.target == Target::HdrPaperWhite => format!("{} nits", self.def.choices[i].text),
             Some(i) if matches!(self.def.target, Target::Upscaler) && self.def.choices[i].text == "off" => {
                 "Game Default (TAAU)".to_owned()
             }
@@ -192,16 +188,9 @@ fn parse_scale_env(text: &str, min: f64, max: f64) -> Option<f64> {
     (v.is_finite() && (min..=max).contains(&v)).then_some(v)
 }
 
-fn env_name(s: &Setting) -> Option<&'static str> {
-    if s.target == Target::HdrPaperWhite && let Some((name, _)) = larp_gpu::hdr::paper_white_env() {
-        return Some(name);
-    }
-    s.env
-}
-
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
-    let var = env_name(s)?;
+    let var = s.env?;
     let text = std::env::var(var).ok()?;
     let value = match s.target {
         Target::UpscalerScale => text
@@ -276,7 +265,6 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::PanelScale => parse_panel_scale_env(&text),
-        Target::HdrPaperWhite => larp_gpu::hdr::paper_white_env().map(|(_, nits)| f64::from(nits)),
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -328,7 +316,6 @@ fn ours(target: Target, value: Option<f64>) {
         // Borderless fullscreen by default unless windowed is chosen.
         Target::DisplayMode => larp_gpu::ask_display_mode(value.is_none_or(|v| v >= 0.5)),
         Target::Hdr => larp_gpu::hdr::ask_hdr(value.is_some_and(|v| v >= 0.5)),
-        Target::HdrPaperWhite => larp_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::PanelScale => larp_gpu::overlay::ask_panel_scale((value.unwrap_or(1.0) * 100.0).round() as u32),
@@ -350,7 +337,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::DisplayMode => larp_gpu::display_mode_status(),
-        Target::Hdr | Target::HdrPaperWhite => larp_gpu::hdr::status(),
+        Target::Hdr => larp_gpu::hdr::status(),
         Target::CrowdDensity => crate::population::crowd_status(),
         Target::TrafficDensity => crate::population::traffic_status(),
         Target::FirstPerson
@@ -417,6 +404,22 @@ fn save_choice(
     Ok(())
 }
 
+/// Offline translation needs the same screen effects as gameplay before
+/// the first cache lookup. Do not create settings, initialize the F10 menu,
+/// or apply unrelated options when preparing shaders.
+pub fn prepare_screen_effects(path: &Path) {
+    let text = read_settings(path).unwrap_or_else(|e| {
+        tracing::warn!(error = ?e.kind(), "settings: could not read the screen effects for shader preparation, using defaults");
+        None
+    });
+    let file = file::File::parse(text.as_deref().unwrap_or_default());
+    for o in options(path, &file) {
+        if matches!(o.def.target, Target::ScreenEffect(_)) {
+            ours(o.def.target, o.written());
+        }
+    }
+}
+
 /// Reads the settings file at `path`, writing it with its defaults first
 /// if there is none, and says in the log what it changes. Call before the
 /// title runs.
@@ -446,6 +449,19 @@ pub fn load(path: PathBuf) {
         }
     };
     let file = file::File::parse(&text);
+    let opts = options(&path, &file);
+    for o in &opts {
+        ours(o.def.target, o.written());
+        if o.def.key == "frame_rate" {
+            larp_gpu::frame::configure_fps(o.written().map(|v| v.round() as u32));
+        }
+    }
+    install(path, file, opts);
+}
+
+/// The last valid file choice wins, with environment overrides taking
+/// precedence through `Opt::written` on both startup paths.
+fn options(path: &Path, file: &file::File) -> Vec<Opt> {
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
         .map(|def| Opt {
@@ -500,11 +516,11 @@ pub fn load(path: PathBuf) {
     }
     for o in &mut opts {
         o.running = o.wanted;
-        ours(o.def.target, o.written());
-        if o.def.key == "frame_rate" {
-            larp_gpu::frame::configure_fps(o.written().map(|v| v.round() as u32));
-        }
     }
+    opts
+}
+
+fn install(path: PathBuf, file: file::File, opts: Vec<Opt>) {
     let set: Vec<String> = opts
         .iter()
         .filter(|o| o.wanted.is_some())
@@ -515,7 +531,7 @@ pub fn load(path: PathBuf) {
         .filter_map(|o| {
             o.env
                 .as_ref()
-                .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.env_name().unwrap_or_default()))
+                .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.def.env.unwrap_or_default()))
         })
         .collect();
     println!(
@@ -539,7 +555,7 @@ pub fn load(path: PathBuf) {
     );
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
         let given = match &o.env {
-            Some((_, v)) => format!("{} from {}", o.number(*v), o.env_name().unwrap_or_default()),
+            Some((_, v)) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
             None => "the title's own, its saved setting".to_owned(),
         };
         println!("resolution     the title's output size this run: {given}");
@@ -738,7 +754,6 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::ScreenEffect(_)
             | Target::DisplayMode
             | Target::Hdr
-            | Target::HdrPaperWhite
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
@@ -778,7 +793,6 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::ScreenEffect(_)
             | Target::DisplayMode
             | Target::Hdr
-            | Target::HdrPaperWhite
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
@@ -925,21 +939,17 @@ pub unsafe fn applying(block: *mut u8) {
 }
 
 /// The output this run's first settings apply made current.
-#[derive(Default)]
 struct RunOutput {
     /// The size the title makes its targets at, once (`(0, 0)` before it).
     size: (u32, u32),
     /// Whether that is the listed size put in place of one the title does
     /// not list ([`settle_output`]): kept so at every apply.
     fell_back: bool,
-    /// The host reserved the extra plane for a scaled HUD or DLSS-G.
-    ui_reserved: bool,
 }
 
 static RUN_OUTPUT: std::sync::Mutex<RunOutput> = std::sync::Mutex::new(RunOutput {
     size: (0, 0),
     fell_back: false,
-    ui_reserved: false,
 });
 
 /// The run's output size in `block` (its width and height at `at`): read at
@@ -987,15 +997,14 @@ unsafe fn settle_output(
 
 /// Called once with the run's output size at the first settings apply,
 /// before the title makes its back buffers ([`on_output`]).
-static ON_OUTPUT: std::sync::OnceLock<Box<dyn Fn(u32, u32) -> bool + Send + Sync>> = std::sync::OnceLock::new();
+static ON_OUTPUT: std::sync::OnceLock<Box<dyn Fn(u32, u32) + Send + Sync>> = std::sync::OnceLock::new();
 
 /// `f` is called once with the run's output size, at the title's first
 /// settings apply: the size whichever way it was chosen (the environment,
 /// or the title's own saved one), for what must be sized from it
 /// before the title makes its back buffers (`apps/larp` hooks'
-/// `backbuffer_budget`). It returns true only when the host reserved a
-/// separate plane even with a saved 4K mode.
-pub fn on_output(f: impl Fn(u32, u32) -> bool + Send + Sync + 'static) {
+/// `backbuffer_budget`).
+pub fn on_output(f: impl Fn(u32, u32) + Send + Sync + 'static) {
     let _ = ON_OUTPUT.set(Box::new(f));
 }
 
@@ -1036,9 +1045,9 @@ fn listed_within(w: u32, h: u32) -> (u32, u32) {
 /// that output expects (`apps/larp` hooks' `backbuffer_budget`), also for a
 /// size the title does not list (16:10): `larp-ultrawide` reads this layer's
 /// detour of the settings apply as a fork that forces 3840x2160 here, and
-/// maps its UI from that size. At a saved 4K it stays off unless the host
-/// confirms a UI plane for the actual output (#1046, #1402).
-/// The size is the run's, from its
+/// maps its UI from that size; at 4K it is
+/// off, as the stock budget expects (a flag the title saved from a run at
+/// another size would otherwise stay on). The size is the run's, from its
 /// first apply: the title makes its back buffers once.
 ///
 /// # Safety
@@ -1054,7 +1063,7 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
     // SAFETY: inside the block (the table), by the caller.
     unsafe {
         settle_output(block, (width_at, height_at), first, &mut guard, any_size);
-        let run = guard.size;
+        let run = &guard.size;
         if first {
             println!(
                 "ui layout      output {}x{}; the title's UI plane as it came: on {}, {}x{}",
@@ -1065,21 +1074,12 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
                 read(block, 0x640, Kind::U32)
             );
             if let Some(f) = ON_OUTPUT.get() {
-                guard.ui_reserved = f(run.0, run.1);
+                f(run.0, run.1);
             }
         }
-        apply_ui_plane(block, &guard);
-    }
-}
-
-/// # Safety
-/// `block` must be a writable settings block of [`BLOCK_SIZE`] bytes.
-unsafe fn apply_ui_plane(block: *mut u8, run: &RunOutput) {
-    // SAFETY: the three video settings are inside the caller's block.
-    unsafe {
-        match run.size {
+        match *run {
             (0, _) | (_, 0) => {}
-            (3840, 2160) if !run.ui_reserved => write(block, 0x638, Kind::Bool, 0.0),
+            (3840, 2160) => write(block, 0x638, Kind::Bool, 0.0),
             _ => {
                 write(block, 0x638, Kind::Bool, 1.0);
                 write(block, 0x63C, Kind::U32, 3840.0);
@@ -1149,13 +1149,16 @@ pub unsafe fn asking(manager: usize) {
         std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
     };
     let mut given = Vec::new();
-    let mut live_frame_rate: Option<Option<u32>> = None;
+    let mut live_frame_rate = None;
     let mut recalc_draw_scale = false;
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
             continue;
         };
         o.running = pick;
+        if o.def.key == "frame_rate" {
+            live_frame_rate = Some((o.written(), o.title));
+        }
         if o.def.target == Target::DrawScale {
             recalc_draw_scale = true;
             given.push(format!(
@@ -1168,14 +1171,9 @@ pub unsafe fn asking(manager: usize) {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
             given.push(format!("{}={}", o.def.key, o.number(v)));
-            if o.def.key == "frame_rate" {
-                live_frame_rate = Some(Some(v.round() as u32));
-            }
             if is_draw_scale_controlled(o.def.key) && pick.is_none() {
                 recalc_draw_scale = true;
             }
-        } else if o.def.key == "frame_rate" {
-            live_frame_rate = Some(None);
         }
     }
     if recalc_draw_scale {
@@ -1185,8 +1183,14 @@ pub unsafe fn asking(manager: usize) {
     }
     QUEUED.store(false, Ordering::Release);
     drop(guard);
-    if let Some(fps) = live_frame_rate {
-        larp_gpu::frame::apply_live_fps(fps);
+    // Clearing the cap also clears the clock override when the title has
+    // supplied no value to write back to its settings block.
+    if let Some((configured, title)) = live_frame_rate {
+        if let Some(fps) = configured {
+            larp_gpu::frame::apply_live_fps(Some(fps.round() as u32));
+        } else {
+            larp_gpu::frame::restore_title_fps(title.map(|v| v.round() as u32));
+        }
     }
     if given.is_empty() {
         return;
@@ -1226,76 +1230,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hdr_ui_brightness_changes_live_and_respects_both_override_names() {
-        use larp_gpu::hdr::{paper_white, paper_white_env};
-        use std::fs;
+    fn frame_rate_uses_the_effective_setting_and_keeps_the_title_default_separate() {
+        let file = file::File::parse("[picture]\nframe_rate = 30\nframe_rate = 40\nframe_rate = 45\n");
+        let mut opts = options(Path::new("settings.ini"), &file);
+        let rate = opts.iter_mut().find(|o| o.def.key == "frame_rate").unwrap();
+        rate.env = None;
+        assert_eq!(rate.written(), Some(40.0));
+        rate.env = Some(("60".to_owned(), 60.0));
+        assert_eq!(rate.written(), Some(60.0));
+        rate.env = Some(("40".to_owned(), 40.0));
+        rate.running = parse(rate.def, "30").unwrap();
+        assert_eq!(rate.written(), Some(40.0));
+        rate.env = None;
+        rate.title = Some(40.0);
+        rate.running = parse(rate.def, "default").unwrap();
+        assert_eq!(rate.written(), None);
+        assert_eq!(rate.title, Some(40.0));
+    }
 
-        const CHILD: &str = "LARP_TEST_HDR_UI";
-        const KEY: &str = "LARP_HDR_PAPER_WHITE";
-        const LEGACY: &str = "DARNER_HDR_PAPER_WHITE";
-        // The menu and the environment cache are process-wide.
-        let Ok(case) = std::env::var(CHILD) else {
-            for case in ["edit", KEY, LEGACY] {
-                let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-                cmd.args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
-                    .env(CHILD, case)
-                    .env_remove(KEY)
-                    .env_remove(LEGACY);
-                if case != "edit" {
-                    cmd.env(LEGACY, "250.5");
-                }
-                if case == KEY {
-                    cmd.env(KEY, "900");
-                }
-                let out = cmd.output().unwrap();
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                assert!(out.status.success() && stdout.contains("1 passed;"), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
-            }
-            return;
-        };
-        let def = SETTINGS.iter().find(|s| s.target == Target::HdrPaperWhite).unwrap();
-        assert_eq!(parse(def, "default"), Some(None));
-        assert_eq!(parse(def, "999"), None);
-        assert!(file::default_text().contains("hdr_paper_white = default\n"));
-        let path = std::env::temp_dir().join(format!("larp-hdr-ui-{}.ini", std::process::id()));
-        let text = "[picture]\nhdr = off\nhdr_paper_white = 180\n";
-        fs::write(&path, text).unwrap();
-        load(path.clone());
-        let press = |action| {
-            assert!(input(action, true));
-            input(0, false);
-        };
-        let row = SETTINGS.iter()
-            .filter(|s| s.page == def.page && !s.at_launch() && !s.ini_only())
-            .position(|s| s.target == def.target)
-            .unwrap();
-        press(TOGGLE);
-        for _ in 0..row {
-            press(DOWN);
-        }
-        if case == "edit" {
-            assert_eq!(paper_white(), 180.0);
-            for (label, nits) in [("203", 203.0), ("250", 250.0), ("300", 300.0), ("350", 350.0),
-                                  ("400", 400.0), ("450", 450.0), ("500", 500.0), ("default", 150.0)] {
-                press(CONFIRM);
-                press(RIGHT);
-                press(CONFIRM);
-                assert_eq!(paper_white(), nits);
-                assert_eq!(fs::read_to_string(&path).unwrap(), text.replace("180", label));
-                assert!(!QUEUED.load(Ordering::Acquire));
-            }
-        } else {
-            let expected = if case == KEY { 500.0 } else { 250.5 };
-            assert_eq!(paper_white_env(), Some((case.as_str(), expected)));
-            assert_eq!(env_name(def), Some(case.as_str()));
-            press(CONFIRM);
-            press(RIGHT);
-            press(CONFIRM);
-            assert_eq!(paper_white(), expected);
-            assert_eq!(fs::read_to_string(&path).unwrap(), text);
-        }
-        press(TOGGLE);
-        fs::remove_file(path).unwrap();
+    #[test]
+    fn offline_screen_effects_use_the_runtime_file_and_override_precedence() {
+        let file = file::File::parse(
+            "[picture]\nvignette = on\nvignette = OFF\nvignette = typo\nheat_haze = off\nheat_haze = default\n",
+        );
+        let mut opts = options(Path::new("settings.ini"), &file);
+        let vignette = opts.iter_mut().find(|o| o.def.key == "vignette").unwrap();
+        vignette.env = None;
+        assert_eq!(vignette.written(), Some(0.0));
+        vignette.env = Some(("on".to_owned(), 1.0));
+        assert_eq!(vignette.written(), Some(1.0));
+        let haze = opts.iter_mut().find(|o| o.def.key == "heat_haze").unwrap();
+        haze.env = None;
+        assert_eq!(haze.written(), None);
     }
 
     #[test]
@@ -1413,29 +1379,6 @@ mod tests {
     }
 
     #[test]
-    fn a_reserved_hud_keeps_its_plane_across_4k_settings_applies() {
-        let mut block = vec![0u8; BLOCK_SIZE];
-        let b = block.as_mut_ptr();
-        let mut run = RunOutput { size: (3840, 2160), ..Default::default() };
-        // SAFETY: b points to the writable test block throughout.
-        unsafe {
-            for reserved in [false, true, true, false] {
-                run.ui_reserved = reserved;
-                write(b, 0x638, Kind::Bool, if reserved { 0.0 } else { 1.0 });
-                apply_ui_plane(b, &run);
-                assert_eq!(read(b, 0x638, Kind::Bool), if reserved { 1.0 } else { 0.0 });
-                if reserved {
-                    assert_eq!(read(b, 0x63C, Kind::U32), 3840.0);
-                    assert_eq!(read(b, 0x640, Kind::U32), 2160.0);
-                }
-            }
-            run.size = (1920, 1080);
-            apply_ui_plane(b, &run);
-            assert_eq!(read(b, 0x638, Kind::Bool), 1.0);
-        }
-    }
-
-    #[test]
     fn the_output_settles_once_and_a_fallback_holds_at_later_applies() {
         let (width_at, height_at) = SETTINGS
             .iter()
@@ -1462,7 +1405,10 @@ mod tests {
 
         // 16:10 asked for, the patches declined: 2560x1440, and still at a
         // later apply that puts the environment's 2560x1600 back.
-        let mut run = RunOutput::default();
+        let mut run = RunOutput {
+            size: (0, 0),
+            fell_back: false,
+        };
         put(b, (2560, 1600));
         unsafe { settle_output(b, (width_at, height_at), true, &mut run, || false) };
         assert_eq!(
@@ -1478,7 +1424,10 @@ mod tests {
         assert_eq!((run.size, size(b)), ((2560, 1440), (2560, 1440)));
 
         // The patches in: 16:10 stays.
-        let mut run = RunOutput::default();
+        let mut run = RunOutput {
+            size: (0, 0),
+            fell_back: false,
+        };
         put(b, (2560, 1600));
         unsafe { settle_output(b, (width_at, height_at), true, &mut run, || true) };
         assert_eq!(
@@ -1487,7 +1436,10 @@ mod tests {
         );
 
         // A listed size: the patches are not asked about.
-        let mut run = RunOutput::default();
+        let mut run = RunOutput {
+            size: (0, 0),
+            fell_back: false,
+        };
         put(b, (1920, 1080));
         unsafe {
             settle_output(b, (width_at, height_at), true, &mut run, || {

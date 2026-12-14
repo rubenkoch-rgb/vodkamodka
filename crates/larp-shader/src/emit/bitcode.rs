@@ -498,11 +498,10 @@ impl Module {
     /// Whether `v` may hold a non-finite float (`±Inf` or `NaN`) from a direct
     /// non-finite-producing op (`fdiv`/`v_rcp_f32`, `log2`, `rsqrt`, `exp2`, or
     /// a non-finite constant), traced up to `depth` hops through selects, phis,
-    /// bitcasts, sign masks, negations, and `fabs`.
+    /// bitcasts, negations, and `fabs`.
     pub(crate) fn may_be_non_finite(&self, v: V, depth: u32) -> bool {
         match v {
-            // Register floats are often literal i32 bits behind a bitcast.
-            V::Const(_) => self.float_k(v).is_some_and(|x| !x.is_finite()),
+            V::Const(_) => self.f32_value(v).is_some_and(|x| !x.is_finite()),
             V::Inst(idx) => {
                 let inst = &self.insts[idx as usize];
                 match &inst.op {
@@ -532,21 +531,6 @@ impl Module {
                     {
                         self.may_be_non_finite(*b, depth - 1)
                     }
-                    // Clearing, setting or toggling the sign bit preserves
-                    // the exponent. Follow these through a register bitcast
-                    // without treating unrelated integer masks as floats.
-                    Op::Bin(op @ (Bin::And | Bin::Or | Bin::Xor), a, b)
-                        if depth > 0 && matches!(self.types[inst.ty.0 as usize], TypeDef::Int(32)) =>
-                    {
-                        let mask = if *op == Bin::And { 0x7fff_ffff } else { 0x8000_0000 };
-                        if self.int_k(*a) == Some((32, mask)) {
-                            self.may_be_non_finite(*b, depth - 1)
-                        } else if self.int_k(*b) == Some((32, mask)) {
-                            self.may_be_non_finite(*a, depth - 1)
-                        } else {
-                            false
-                        }
-                    }
                     Op::Select(_, t, f) if depth > 0 => {
                         self.may_be_non_finite(*t, depth - 1)
                             || self.may_be_non_finite(*f, depth - 1)
@@ -564,8 +548,35 @@ impl Module {
         }
     }
 
-    /// Instructions whose f32 binary ops must stay strictly IEEE-exact (no
-    /// LLVM `fast` flags and no `FMad` contraction):
+    /// Protect both the strict dataflow cone and local operations that can
+    /// produce or consume non-finite values from `fast` and `FMad` contraction.
+    pub(super) fn strict_fp_insts(&self) -> Vec<bool> {
+        // Cone split adapted from Arkenoz's vodka PR #1141 (1dad346e).
+        // The walk uses the strict bit as its visited marker. Setting it for
+        // local guards first would stop the walk before their operands.
+        let mut strict = self.strict_fp_cone();
+        // Even outside the cone, keep expected infinities such as 1.0 / 0.0
+        // in ShallowWaterSim and log2(0.0) * 0.25 in PS_FoamIntensity.
+        for blk in &self.blocks {
+            for &i in &blk.body {
+                let inst = &self.insts[i as usize];
+                if strict[i as usize] || !matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                {
+                    continue;
+                }
+                strict[i as usize] = match &inst.op {
+                    Op::Bin(Bin::SDiv, _, _) => true,
+                    Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b) => {
+                        self.may_be_non_finite(*a, 2) || self.may_be_non_finite(*b, 2)
+                    }
+                    _ => false,
+                };
+            }
+        }
+        strict
+    }
+
+    /// Instructions contributing to outputs and checks that require strict math:
     /// - The full backward dataflow cone of every `storeOutput` /
     ///   `storeVertexOutput` targeting `self.strict_outputs` (`SV_Position`,
     ///   `SV_Depth*`, `SV_ClipDistance`, `SV_CullDistance`), including through
@@ -573,12 +584,7 @@ impl Module {
     /// - The full backward dataflow cone of `dx.op.isSpecialFloat.*` and
     ///   `fcmp ord` / `uno` so `nnan`/`ninf` never eliminates NaN/Inf checks
     ///   in iterative simulations (`ShallowWaterSim`, `PS_InteractionFoam`).
-    /// - Float `fdiv` (`v_rcp_f32`) and float binary ops directly consuming a
-    ///   potentially non-finite operand (`fdiv`, `log2`, `rsqrt`, `exp2`) so
-    ///   expected `±Inf` values (e.g. `log2(0.0) * 0.25 -> exp2(-Inf) = 0.0`
-    ///   in `PS_FoamIntensity`, or `1.0 / 0.0` in `ShallowWaterSim`) are never
-    ///   poisoned by LLVM `ninf`/`nnan`.
-    pub(super) fn strict_fp_insts(&self) -> Vec<bool> {
+    fn strict_fp_cone(&self) -> Vec<bool> {
         let mut strict = vec![false; self.insts.len()];
         let mut work: Vec<u32> = Vec::new();
         let mark = |v: V, strict: &mut [bool], work: &mut Vec<u32>| {
@@ -592,23 +598,8 @@ impl Module {
         let mut has_stores = false;
         for blk in &self.blocks {
             for &i in &blk.body {
-                let inst = &self.insts[i as usize];
-                match &inst.op {
+                match &self.insts[i as usize].op {
                     Op::Store(..) => has_stores = true,
-                    Op::Bin(Bin::SDiv, _, _)
-                        if matches!(self.types[inst.ty.0 as usize], TypeDef::Float) =>
-                    {
-                        strict[i as usize] = true;
-                    }
-                    // A sign operation on a register takes three hops:
-                    // bitcast to float, sign mask, bitcast from float.
-                    Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b)
-                        if matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
-                            && (self.may_be_non_finite(*a, 3)
-                                || self.may_be_non_finite(*b, 3)) =>
-                    {
-                        strict[i as usize] = true;
-                    }
                     Op::Cmp(p, a, b) if matches!(*p, pred::ORD | pred::UNO) => {
                         mark(*a, &mut strict, &mut work);
                         mark(*b, &mut strict, &mut work);
@@ -1591,8 +1582,7 @@ fn signed(v: i64) -> u64 {
 /// The bitstream: little-endian 32-bit words filled from bit 0.
 #[derive(Default)]
 struct Writer {
-    // Keep word indexing for block lengths, but let finish reuse this allocation.
-    words: Vec<[u8; 4]>,
+    words: Vec<u32>,
     cur: u64,
     bits: u32,
     /// Per open block: abbreviation width, index of its length word.
@@ -1620,7 +1610,7 @@ impl Writer {
         self.cur |= v << self.bits;
         self.bits += width;
         if self.bits >= 32 {
-            self.words.push((self.cur as u32).to_le_bytes());
+            self.words.push(self.cur as u32);
             self.cur >>= 32;
             self.bits -= 32;
         }
@@ -1640,30 +1630,9 @@ impl Writer {
         self.emit(v, width);
     }
 
-    /// Record operands use five payload bits and one continuation bit per
-    /// group. Up to four groups fit in one emit even at a word boundary.
-    #[inline]
-    fn vbr6(&mut self, v: u64) {
-        let more = |x: u64| (x & 31) | 32;
-        if v < 1 << 5 {
-            self.emit(v, 6);
-        } else if v < 1 << 10 {
-            self.emit(more(v) | ((v >> 5) << 6), 12);
-        } else if v < 1 << 15 {
-            self.emit(more(v) | (more(v >> 5) << 6) | ((v >> 10) << 12), 18);
-        } else if v < 1 << 20 {
-            self.emit(
-                more(v) | (more(v >> 5) << 6) | (more(v >> 10) << 12) | ((v >> 15) << 18),
-                24,
-            );
-        } else {
-            self.vbr(v, 6);
-        }
-    }
-
     fn align(&mut self) {
         if self.bits > 0 {
-            self.words.push((self.cur as u32).to_le_bytes());
+            self.words.push(self.cur as u32);
             self.cur = 0;
             self.bits = 0;
         }
@@ -1680,7 +1649,7 @@ impl Writer {
         self.vbr(id, 8);
         self.vbr(u64::from(width), 4);
         self.align();
-        self.words.push([0; 4]);
+        self.words.push(0);
         self.stack.push((width, self.words.len()));
     }
 
@@ -1688,16 +1657,16 @@ impl Writer {
         self.emit(0, self.width()); // END_BLOCK
         self.align();
         let (_, start) = self.stack.pop().expect("open block");
-        self.words[start - 1] = ((self.words.len() - start) as u32).to_le_bytes();
+        self.words[start - 1] = (self.words.len() - start) as u32;
     }
 
     /// An unabbreviated record.
     fn record(&mut self, code: u64, ops: &[u64]) {
         self.emit(3, self.width());
-        self.vbr6(code);
-        self.vbr6(ops.len() as u64);
+        self.vbr(code, 6);
+        self.vbr(ops.len() as u64, 6);
         for &o in ops {
-            self.vbr6(o);
+            self.vbr(o, 6);
         }
     }
 
@@ -1705,25 +1674,92 @@ impl Writer {
     /// encoded as VBR6 operands (bit-exact with `chars()` without allocating).
     fn record_bytes(&mut self, code: u64, prefix: &[u64], bytes: &[u8]) {
         self.emit(3, self.width());
-        self.vbr6(code);
-        self.vbr6((prefix.len() + bytes.len()) as u64);
+        self.vbr(code, 6);
+        self.vbr((prefix.len() + bytes.len()) as u64, 6);
         for &o in prefix {
-            self.vbr6(o);
+            self.vbr(o, 6);
         }
         for &b in bytes {
-            self.vbr6(u64::from(b));
+            self.vbr(u64::from(b), 6);
         }
     }
 
     fn finish(mut self) -> Vec<u8> {
         self.align();
-        self.words.into_flattened()
+        let mut out = Vec::with_capacity(self.words.len() * 4);
+        for &w in &self.words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn is_strict(strict: &[bool], value: V) -> bool {
+        let V::Inst(i) = value else { unreachable!() };
+        strict[i as usize]
+    }
+
+    #[test]
+    fn strict_fp_traces_denominator_through_division() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let float = m.float();
+        let ptr = m.global("in", float, 3);
+        let [a, x, y] = std::array::from_fn(|_| m.load(b, ptr));
+        let one = m.f32(1.0f32.to_bits());
+        let product = m.bin(b, Bin::Mul, a, x);
+        let denominator = m.bin(b, Bin::Add, product, y);
+        let reciprocal = m.bin(b, Bin::SDiv, one, denominator);
+        m.cmp(b, pred::UNO, reciprocal, one);
+
+        let strict = m.strict_fp_insts();
+        assert!(is_strict(&strict, reciprocal));
+        assert!(is_strict(&strict, denominator));
+        assert!(is_strict(&strict, product));
+    }
+
+    #[test]
+    fn strict_fp_traces_both_inputs_of_guarded_output_consumers() {
+        for op in [Bin::Add, Bin::Sub, Bin::Mul] {
+            let mut s = crate::emit::shader::Shader::new(false);
+            let b = s.entry;
+            let ptr = s.m.global("in", s.t.f32, 3);
+            let [x, y] = std::array::from_fn(|_| s.m.load(b, ptr));
+            let one = s.m.f32(1.0f32.to_bits());
+            let denominator = s.m.bin(b, Bin::Add, x, one);
+            let reciprocal = s.m.bin(b, Bin::SDiv, one, denominator);
+            let scale = s.m.bin(b, Bin::Mul, x, y);
+            let output = s.m.bin(b, op, reciprocal, scale);
+            let zero = s.m.i32(0);
+            let col = s.m.i8(0);
+            s.op(
+                b,
+                "storeOutput.f32",
+                Attr::NoUnwind,
+                s.t.void,
+                5,
+                &[zero, zero, col, output],
+            );
+            s.m.set_strict_outputs(vec![0]);
+
+            let strict = s.m.strict_fp_insts();
+            assert!(is_strict(&strict, output));
+            assert!(is_strict(&strict, denominator));
+            assert!(is_strict(&strict, scale));
+
+            // Ordinary shading keeps the local guards without making their inputs strict.
+            s.m.set_strict_outputs(vec![]);
+            let local = s.m.strict_fp_insts();
+            assert!(is_strict(&local, reciprocal));
+            assert!(is_strict(&local, output));
+            assert!(!is_strict(&local, denominator));
+            assert!(!is_strict(&local, scale));
+        }
+    }
 
     #[test]
     fn committed_triangle_reads_stay_behind_the_hit_branch() {
@@ -1778,49 +1814,6 @@ mod tests {
     }
 
     #[test]
-    fn vbr6_matches_generic_at_every_word_offset() {
-        for pad in 0..32 {
-            let mut batched = Writer::default();
-            let mut generic = Writer::default();
-            let boundaries = (0..64).step_by(5).map(|bits| 1u64 << bits);
-            for v in boundaries.flat_map(|n| [n - 1, n, n + 1]).chain([u64::MAX]) {
-                let prefix = (1 << pad) - 1;
-                batched.emit(prefix, pad);
-                generic.emit(prefix, pad);
-                batched.vbr6(v);
-                generic.vbr(v, 6);
-                assert_eq!((batched.bits, batched.cur), (generic.bits, generic.cur));
-                batched.align();
-                generic.align();
-            }
-            assert_eq!(batched.finish(), generic.finish(), "initial offset {pad}");
-        }
-    }
-
-    #[test]
-    fn writer_reuses_little_endian_words_with_nested_block_lengths() {
-        let mut w = Writer::with_capacity(16);
-        w.bytes(b"BC\xc0\xde");
-        w.enter(MODULE_BLOCK, 3);
-        w.record(1, &[1]);
-        w.enter(FUNCTION_BLOCK, 4);
-        w.record_bytes(6, &[42], b"dx");
-        w.exit();
-        w.exit();
-        let buffer = w.words.as_ptr().cast::<u8>();
-        let bytes = w.finish();
-        assert_eq!(bytes.as_ptr(), buffer);
-        // The original writer's bytes, including both patched block lengths.
-        assert_eq!(
-            bytes,
-            [
-                66, 67, 192, 222, 33, 12, 0, 0, 6, 0, 0, 0, 11, 130, 32, 12, 4, 0, 0, 0, 2, 0, 0,
-                0, 99, 12, 106, 64, 14, 248, 0, 0, 0, 0, 0, 0,
-            ]
-        );
-    }
-
-    #[test]
     fn writer_record_bytes_and_finish_match_reference() {
         let payloads: &[(&[u64], &[u8])] = &[
             (&[], b""),
@@ -1846,7 +1839,7 @@ mod tests {
             w_ref.record(6, &ops);
             w_ref.exit();
             w_ref.align();
-            let expected: Vec<u8> = w_ref.words.iter().flatten().copied().collect();
+            let expected: Vec<u8> = w_ref.words.iter().flat_map(|w| w.to_le_bytes()).collect();
             assert_eq!(got, expected);
         }
     }

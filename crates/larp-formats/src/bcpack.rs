@@ -12,6 +12,7 @@
 //! the BC7 control codes and the dictionaries are constants of the format,
 //! kept in `bcpack-tables.bin` beside this file ([`Tables::builtin`]).
 
+use std::cell::RefCell;
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -329,25 +330,15 @@ pub fn old_bc7_reading() -> bool {
     std::env::var_os("LARP_BCPACK_OLD_BC7").is_some_and(|v| v == "1")
 }
 
-/// Up to 16 lanes of two symbols each. The lane state and block history
-/// live across refills, so the record buffer stays at 8 KiB for any image.
-const CHUNK_BLOCKS: usize = 256;
-const MAX_STRIDE: usize = 32;
+const MAX_RETAINED_RECORDS: usize = 8 << 20;
 
-#[allow(clippy::large_enum_variant)] // One stack-resident history per decode.
-enum History {
-    Plain([Plain; HISTORY]),
-    Bc6([(Bc6Ep, Bc6Ix); HISTORY]),
-    Bc7([(Bc7Ep, Bc7Ix); HISTORY]),
+thread_local! {
+    static RECORDS: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
-
-/// Absolute block number, record and output bytes.
-type Block<'a> = (usize, (&'a [u8], &'a mut [u8]));
 
 /// Unpacks `src` (BC number `bc`, 1 and 3-7) into `dst`, whose length gives
 /// the block count. The stream carries no size: bytes after the last one the
-/// lanes need are ignored, a stream that runs out is an error. On error
-/// the destination may contain a partially decoded image.
+/// lanes need are ignored, a stream that runs out is an error.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
     decode_impl(bc, src, dst, tables, true)
 }
@@ -358,22 +349,6 @@ fn decode_impl(
     dst: &mut [u8],
     tables: &Tables,
     simd: bool,
-) -> Result<(), Error> {
-    // The smallest mip levels hold at most 64 blocks in 512 bytes.
-    // Avoid zeroing the full record buffer for these short streams.
-    if dst.len() <= 512 {
-        return decode_buffered(bc, src, dst, tables, simd, &mut [[0; MAX_STRIDE]; 64]);
-    }
-    decode_buffered(bc, src, dst, tables, simd, &mut [[0; MAX_STRIDE]; CHUNK_BLOCKS])
-}
-
-fn decode_buffered(
-    bc: u8,
-    src: &[u8],
-    dst: &mut [u8],
-    tables: &Tables,
-    simd: bool,
-    scratch: &mut [[u8; MAX_STRIDE]],
 ) -> Result<(), Error> {
     let block = match bc {
         1 | 4 => 8,
@@ -393,47 +368,47 @@ fn decode_buffered(
         _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
     };
     let stride = widths.len() * per;
-    let capacity = scratch.len().min(blocks);
-    let records = &mut scratch.as_flattened_mut()[..capacity * stride];
-    let mut history = match bc {
-        6 => History::Bc6([Default::default(); HISTORY]),
-        7 => History::Bc7([Default::default(); HISTORY]),
-        _ => History::Plain([Plain::default(); HISTORY]),
-    };
-    let mut first = 0;
-    let mut result = Ok(());
-    let mut emit = |chunk: &[u8]| {
-        // Finish the lanes even after a bad block. As in the whole-image
-        // decoder, a malformed or truncated lane takes precedence.
-        if result.is_err() {
-            return;
+    RECORDS.with(|scratch| {
+        let mut records = scratch.borrow_mut();
+        records.clear();
+        records.resize(blocks * stride, 0);
+        let res = (|| {
+            if simd {
+                lanes_decode(tables, widths, per, blocks, src, &mut records)?;
+            } else {
+                let mut next = src.iter().copied();
+                lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
+            }
+            let records = records.chunks_exact(stride);
+            let out = dst.chunks_exact_mut(block);
+            let t = tables;
+            match bc {
+                1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
+                3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
+                4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
+                5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
+                6 => bc6(records, out, &t.bc6),
+                _ => bc7(records, out, t),
+            }
+        })();
+        if records.capacity() > MAX_RETAINED_RECORDS {
+            records.clear();
+            records.shrink_to(MAX_RETAINED_RECORDS);
         }
-        let end = first + chunk.len() / stride;
-        let out = dst[first * block..end * block].chunks_exact_mut(block);
-        let batch = (first..).zip(chunk.chunks_exact(stride).zip(out));
-        let t = tables;
-        result = match &mut history {
-            History::Plain(h) => match bc {
-                1 => plain(batch, h, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
-                3 => plain(batch, h, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
-                4 => plain(batch, h, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
-                _ => plain(batch, h, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
-            },
-            History::Bc6(h) => bc6(batch, h, &t.bc6),
-            History::Bc7(h) => bc7(batch, h, t),
-        };
-        first = end;
-    };
-    if simd {
-        lanes_decode(tables, widths, per, blocks, src, records, &mut emit)?;
-    } else {
-        let mut next = src.iter().copied();
-        lanes(tables, widths, per, blocks, |_| next.next(), records, &mut emit)?;
-    }
-    result
+        res
+    })
 }
 
 // Lanes.
+
+// The encoder can omit one or two trailing zero bytes from the normalized
+// state. See @wish131400's single-block streams (larpcity/larp#1855) and
+// @SergeAx's fast-bcpack decoder (skuza-oss/vodka#470).
+fn legal_end(x: u32) -> bool {
+    x == LOW || x == LOW >> 8 || x == LOW >> 16
+}
+
+const BAD_END: Error = Error("invalid BCPack lane end state");
 
 #[derive(Clone, Copy, Default)]
 struct Lane {
@@ -455,7 +430,7 @@ struct Lane {
 impl Lane {
     /// One step: take the latched byte (header, length or payload) and
     /// decode at most one symbol.
-    fn step(&mut self, t: &Tables) -> Result<(), Error> {
+    fn step(&mut self, t: &Tables, draining: bool) -> Result<(), Error> {
         if self.phase != 3 {
             let Some(b) = self.latch.take() else {
                 return Ok(());
@@ -487,14 +462,22 @@ impl Lane {
             return Ok(());
         }
         let mut x = self.x;
-        if x < LOW
-            && let Some(b) = self.latch.take()
-        {
+        let consumed = if x < LOW && let Some(b) = self.latch.take() {
             self.left = self.left.wrapping_sub(1);
             x = x << 8 | u32::from(b);
-        }
+            true
+        } else {
+            false
+        };
         self.need = self.left != 0 && self.latch.is_none();
-        if x > LOW {
+        if draining {
+            // The last symbol has been handed off. Finish the declared
+            // payload in feeder order, without starting another fragment.
+            if x > LOW {
+                return Err(BAD_END);
+            }
+            self.x = x;
+        } else if x > LOW {
             let freq = &t.freq[usize::from(self.model)];
             let start = &t.start[usize::from(self.model)];
             let slot = x & 0xffff;
@@ -513,16 +496,20 @@ impl Lane {
             };
             self.x = (x >> 16).wrapping_mul(f).wrapping_add(rem);
             self.out = Some(sym as u8);
-        } else if self.left != 0 {
-            // At exactly 2^24 the lane neither reads nor decodes again; only a
-            // lane that has delivered its symbols may end up there.
+        } else if self.left != 0 || (consumed && x < LOW) {
+            // A short final refill spends one more cycle draining before
+            // requesting a header. Otherwise it takes another lane's byte.
             self.x = x;
         } else {
-            // The fragment ends; a byte read in this step does not reach the carried state.
             self.phase = 0;
             self.need = self.latch.is_none();
             if self.reset {
+                if !legal_end(x) {
+                    return Err(BAD_END);
+                }
                 self.x = 0;
+            } else {
+                self.x = x;
             }
         }
         Ok(())
@@ -556,7 +543,6 @@ fn lanes(
     blocks: usize,
     mut fetch: impl FnMut(usize) -> Option<u8>,
     records: &mut [u8],
-    emit: &mut dyn FnMut(&[u8]),
 ) -> Result<(), Error> {
     let mut lanes = [Lane::default(); 16];
     let lanes = &mut lanes[..widths.len()];
@@ -570,22 +556,24 @@ fn lanes(
     // Where symbol `pos` of lane 0 goes; lane j's is `per * j` further on.
     let mut at = 0;
     while pos < blocks * per {
+        let last = pos + 1 == blocks * per;
         let (mut taken, mut moved) = (0, false);
         for (j, lane) in lanes.iter_mut().enumerate() {
             let bit = 1 << j;
-            let before = taken;
             if !lane.stalled {
-                lane.step(t)?;
+                lane.step(t, last && done & bit != 0)?;
             }
             let waiting = lane.out.is_some() && done & bit != 0;
-            if lane.need && !waiting && taken < ROUND_BYTES {
-                // Past the end nothing arrives; in a valid stream only finished lanes ask there.
-                if let Some(b) = fetch(j) {
-                    lane.latch = Some(b);
-                    taken += 1;
-                }
+            if lane.need
+                && !waiting
+                && taken < ROUND_BYTES
+                && let Some(b) = fetch(j)
+            {
+                lane.latch = Some(b);
+                taken += 1;
             }
-            lane.stalled = (lane.need && before >= ROUND_BYTES) || waiting;
+            // Neither a full round nor EOF grants a missing byte.
+            lane.stalled = waiting || (lane.need && lane.latch.is_none());
             if !lane.stalled
                 && let Some(sym) = lane.out.take()
             {
@@ -594,17 +582,16 @@ fn lanes(
                 moved = true;
             }
         }
-        if done == full {
+        if done == full && (!last || lanes.iter().all(|lane| lane.left == 0)) {
+            if last && lanes.iter().any(|lane| !legal_end(lane.x)) {
+                return Err(BAD_END);
+            }
             pos += 1;
             at += if pos.is_multiple_of(per) {
                 stride - per + 1
             } else {
                 1
             };
-            if at == records.len() {
-                emit(records);
-                at = 0;
-            }
             done = 0;
             moved = true;
         }
@@ -613,9 +600,6 @@ fn lanes(
         if idle > 3 {
             return Err(Error("the stream ends early or is corrupt"));
         }
-    }
-    if at != 0 {
-        emit(&records[..at]);
     }
     Ok(())
 }
@@ -629,15 +613,14 @@ fn lanes_decode(
     blocks: usize,
     src: &[u8],
     records: &mut [u8],
-    emit: &mut dyn FnMut(&[u8]),
 ) -> Result<(), Error> {
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: AVX2 support was checked immediately above.
-        return unsafe { simd::lanes_avx2(t, widths, per, blocks, src, records, emit) };
+        return unsafe { simd::lanes_avx2(t, widths, per, blocks, src, records) };
     }
     let mut next = src.iter().copied();
-    lanes(t, widths, per, blocks, |_| next.next(), records, emit)
+    lanes(t, widths, per, blocks, |_| next.next(), records)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -704,12 +687,25 @@ mod simd {
             take |= lowbit;
             rem ^= lowbit;
         }
-        let overflow = if can_take == ROUND_BYTES && total_wants > ROUND_BYTES {
-            want ^ take
-        } else {
-            0
-        };
-        (can_take, take, overflow)
+        (can_take, take, want ^ take)
+    }
+
+    // Only needed at fragment boundaries, including the final row.
+    #[target_feature(enable = "avx2")]
+    fn check_ends(mut mask: u16, lo: __m256i, hi: __m256i) -> Result<(), Error> {
+        let mut states = [0u32; 16];
+        // SAFETY: each unaligned store writes eight distinct u32s.
+        unsafe {
+            _mm256_storeu_si256(states.as_mut_ptr().cast(), lo);
+            _mm256_storeu_si256(states.as_mut_ptr().add(8).cast(), hi);
+        }
+        while mask != 0 {
+            if !super::legal_end(states[mask.trailing_zeros() as usize]) {
+                return Err(super::BAD_END);
+            }
+            mask &= mask - 1;
+        }
+        Ok(())
     }
 
     #[inline(always)]
@@ -739,7 +735,7 @@ mod simd {
             // 12 lanes, 1 symbol/block => 12 bytes exact at `pos * 12`.
             let base = pos * stride;
             debug_assert!(base + 12 <= records.len());
-            // SAFETY: `pos` is a row in the current chunk, `stride == 12`.
+            // SAFETY: `pos < blocks`, `stride == 12`, `records.len() == blocks * 12`.
             unsafe {
                 let dst = records.as_mut_ptr().add(base);
                 _mm_storel_epi64(dst.cast(), row_syms);
@@ -751,7 +747,7 @@ mod simd {
         } else {
             let base = (pos >> 1) * stride;
             debug_assert!(base + stride <= records.len());
-            // SAFETY: the chunk contains whole blocks of `n_lanes * 2` bytes.
+            // SAFETY: `pos >> 1 < blocks`, `stride == n_lanes * 2` (24 or 32).
             unsafe {
                 let lo16 = _mm_unpacklo_epi8(*row0, row_syms);
                 let hi16 = _mm_unpackhi_epi8(*row0, row_syms);
@@ -832,15 +828,11 @@ mod simd {
         blocks: usize,
         src: &[u8],
         records: &mut [u8],
-        emit: &mut dyn FnMut(&[u8]),
     ) -> Result<(), Error> {
         let n_lanes = widths.len();
         debug_assert!(n_lanes == 12 || n_lanes == 16);
         debug_assert!(per == 1 || per == 2);
         let stride = n_lanes * per;
-        assert!(!records.is_empty() && records.len().is_multiple_of(stride));
-        let chunk_rows = records.len() / n_lanes;
-        let mut row = 0;
         let active_mask: u16 = if n_lanes == 16 { 0xffff } else { 0x0fff };
 
         let mut width_arr = [0u8; 16];
@@ -886,6 +878,7 @@ mod simd {
         let mut src_pos = 0usize;
 
         while pos < total_pos {
+            let last = pos + 1 == total_pos;
             let step_mask = active_mask & !stalled;
             let p3_mask = step_mask & in_phase3;
             let non_p3 = step_mask & !in_phase3;
@@ -995,9 +988,26 @@ mod simd {
                     let gt_low = (_mm256_movemask_ps(_mm256_castsi256_ps(gt_lo)) as u16)
                         | ((_mm256_movemask_ps(_mm256_castsi256_ps(gt_hi)) as u16) << 8);
 
+                    // Like Lane::step, a lane that delivered its last symbol
+                    // drains only its own remaining bytes. It cannot restart.
+                    let draining = if last { done } else { 0 };
                     let decode_mask = p3_mask & gt_low;
-                    let carry_mask = p3_mask & !gt_low & left_nz;
-                    let end_frag = p3_mask & !gt_low & left_zero;
+                    if decode_mask & draining != 0 {
+                        return Err(super::BAD_END);
+                    }
+                    let mut end_frag = p3_mask & !gt_low & left_zero & !draining;
+                    // A refill below LOW must drain for one cycle, just
+                    // like Lane::step. An exact LOW can request a header now.
+                    if end_frag & consume != 0 {
+                        let low = _mm256_set1_epi32(LOW as i32);
+                        let eq_lo = _mm256_cmpeq_epi32(x_cur_lo, low);
+                        let eq_hi = _mm256_cmpeq_epi32(x_cur_hi, low);
+                        let at_low = (_mm256_movemask_ps(_mm256_castsi256_ps(eq_lo)) as u16)
+                            | ((_mm256_movemask_ps(_mm256_castsi256_ps(eq_hi)) as u16) << 8);
+                        end_frag &= !consume | at_low;
+                    }
+                    // Commit every refill. A reset clears its state below.
+                    let carry_mask = consume & !gt_low;
 
                     need = (need & !p3_mask) | (p3_mask & (left_nz | end_frag) & !has_latch);
 
@@ -1100,6 +1110,7 @@ mod simd {
                     if end_frag != 0 {
                         let zero_x = end_frag & reset_mask;
                         if zero_x != 0 {
+                            check_ends(zero_x, x_cur_lo, x_cur_hi)?;
                             let (zx_lo, zx_hi) = avx2_mask_u32_lo_hi(zero_x);
                             x_lo = _mm256_andnot_si256(zx_lo, x_lo);
                             x_hi = _mm256_andnot_si256(zx_hi, x_hi);
@@ -1150,18 +1161,6 @@ mod simd {
                 }
                 out_valid &= !deliver;
                 done |= deliver;
-                if done == active_mask {
-                    unsafe {
-                        flush_row(records, n_lanes, per, stride, row, &mut row0, row_syms);
-                    }
-                    pos += 1;
-                    row += 1;
-                    if row == chunk_rows {
-                        emit(records);
-                        row = 0;
-                    }
-                    done = 0;
-                }
                 idle = 0;
             } else if can_take > 0 {
                 idle = 0;
@@ -1171,9 +1170,19 @@ mod simd {
                     return Err(Error("the stream ends early or is corrupt"));
                 }
             }
-        }
-        if row != 0 {
-            emit(&records[..row * n_lanes]);
+            // Once all symbols have been delivered, each pending byte is
+            // either latched or awaiting a grant. A drain can finish on a
+            // round with no deliveries.
+            if done == active_mask && (!last || (has_latch | stalled) == 0) {
+                if last {
+                    check_ends(active_mask, x_lo, x_hi)?;
+                }
+                unsafe {
+                    flush_row(records, n_lanes, per, stride, pos, &mut row0, row_syms);
+                }
+                pos += 1;
+                done = 0;
+            }
         }
         Ok(())
     }
@@ -1192,24 +1201,14 @@ fn references(s: &[u8], paired: bool) -> (usize, usize) {
     (usize::from(ix.wrapping_add(delta)), usize::from(ix))
 }
 
-/// Two bytes, the first on the even bits. Also used for the paired
-/// four-bit references, which need only the low byte.
+/// Two 4-bit symbols, the first on the even bits.
 #[inline]
-fn wide(a: u8, b: u8) -> u16 {
-    const SPREAD: [u16; 256] = {
-        let mut table = [0; 256];
-        let mut i = 1;
-        while i < 256 {
-            table[i] = (table[i / 2] << 2) | (i as u16 & 1);
-            i += 1;
-        }
-        table
-    };
-    SPREAD[usize::from(a)] | (SPREAD[usize::from(b)] << 1)
-}
-
 fn interleave(a: u8, b: u8) -> u8 {
-    wide(a, b) as u8
+    const SPREAD4: [u8; 16] = [
+        0x00, 0x01, 0x04, 0x05, 0x10, 0x11, 0x14, 0x15, 0x40, 0x41, 0x44, 0x45, 0x50, 0x51, 0x54,
+        0x55,
+    ];
+    SPREAD4[usize::from(a & 15)] | (SPREAD4[usize::from(b & 15)] << 1)
 }
 
 /// Block `i`'s reference `r`: 0 none, else `r` blocks back, before the first
@@ -1251,18 +1250,19 @@ const BC4: Widths = widths([8, 8, 0, 0, 0, 0, 0, 0], 16, 0, false);
 const BC5: Widths = widths([8, 8, 8, 8, 0, 0, 0, 0], 32, 0, true);
 
 fn plain<'a>(
-    blocks: impl Iterator<Item = Block<'a>>,
-    history: &mut [Plain; HISTORY],
+    records: impl Iterator<Item = &'a [u8]>,
+    out: impl Iterator<Item = &'a mut [u8]>,
     dictionary: &[Plain],
     w: &Widths,
     residual: impl Fn(&[u8]) -> Plain,
     pack: fn(&Plain, &mut [u8]),
 ) -> Result<(), Error> {
+    let mut history = [Plain::default(); HISTORY];
     let zero = Plain::default();
-    for (i, (s, block)) in blocks {
+    for (i, (s, block)) in records.zip(out).enumerate() {
         let (ep_ref, ix_ref) = references(s, w.paired);
-        let ep_ref = &pick(i, ep_ref, history, dictionary, &zero).ep;
-        let ix_ref = &pick(i, ix_ref, history, dictionary, &zero).ix;
+        let ep_ref = &pick(i, ep_ref, &history, dictionary, &zero).ep;
+        let ix_ref = &pick(i, ix_ref, &history, dictionary, &zero).ix;
         let mut v = residual(s);
         for ((v, r), bits) in v.ep.iter_mut().zip(ep_ref).zip(w.ep) {
             *v = v.wrapping_add(*r) & ((1u16 << bits) - 1) as u8;
@@ -1437,21 +1437,6 @@ impl Bits {
         }
         self.at += n;
     }
-
-    /// A set of 16 indices fits in one word: at most four bits each,
-    /// with the high bit omitted at each partition's anchor.
-    fn indices(&mut self, values: &[i16; 16], bits: u8, anchors: u16, bias: u16) {
-        debug_assert!((2..=4).contains(&bits));
-        let mut word = 0u64;
-        let mut at = 0;
-        for (p, &value) in values.iter().enumerate() {
-            let n = u32::from(bits) - u32::from((anchors >> p) & 1);
-            let field = (value as u16).wrapping_add(bias) & ((1 << n) - 1);
-            word |= u64::from(field) << at;
-            at += n;
-        }
-        self.put(word, at);
-    }
 }
 
 // BC7.
@@ -1514,12 +1499,13 @@ fn bc7_precision(ctrl: u16) -> [u8; 4] {
 }
 
 fn bc7<'a>(
-    blocks: impl Iterator<Item = Block<'a>>,
-    history: &mut [(Bc7Ep, Bc7Ix); HISTORY],
+    records: impl Iterator<Item = &'a [u8]>,
+    out: impl Iterator<Item = &'a mut [u8]>,
     t: &Tables,
 ) -> Result<(), Error> {
+    let mut history = [(Bc7Ep::default(), Bc7Ix::default()); HISTORY];
     let zero = (Bc7Ep::default(), Bc7Ix::default());
-    for (i, (s, block)) in blocks {
+    for (i, (s, block)) in records.zip(out).enumerate() {
         let (ep_ref, ix_ref) = references(s, true);
         let ctrl = t.ctrl7[usize::from(s[31] & 15) << 5 | usize::from(s[30] & 31)];
         if ctrl == 0 {
@@ -1554,7 +1540,7 @@ fn bc7<'a>(
                 0,
             ],
         ];
-        let r = &pick(i, ep_ref, history, &t.bc7, &zero).0;
+        let r = &pick(i, ep_ref, &history, &t.bc7, &zero).0;
         let mut ep = Bc7Ep {
             ctrl,
             ..Default::default()
@@ -1577,7 +1563,7 @@ fn bc7<'a>(
             }
         }
         let bits = BC7_INDEX[mode];
-        let rx = &pick(i, ix_ref, history, &t.bc7, &zero).1;
+        let rx = &pick(i, ix_ref, &history, &t.bc7, &zero).1;
         let mut ix = Bc7Ix {
             bits,
             ..Default::default()
@@ -1641,12 +1627,18 @@ fn bc7_pack(ep: &Bc7Ep, ix: &Bc7Ix, prec: [u8; 4], out: &mut [u8]) {
         m if pbits(m) => (0..ends).for_each(|e| w.put(field(e / 2, e % 2, prec[0]) & 1, 1)),
         _ => {}
     }
-    let anchors = match subsets {
-        2 => 1 | (1 << ANCHOR2[part]),
-        3 => 1 | (1 << ANCHOR3A[part]) | (1 << ANCHOR3B[part]),
-        _ => 1,
+    let anchors: &[u8] = match subsets {
+        2 => &[0, ANCHOR2[part]],
+        3 => &[0, ANCHOR3A[part], ANCHOR3B[part]],
+        _ => &[0],
     };
-    let mut indices = |set: usize| w.indices(&ix.ix[set], ix.bits[set], anchors, 0);
+    let mut indices = |set: usize| {
+        let bits = ix.bits[set];
+        for (p, &v) in ix.ix[set].iter().enumerate() {
+            let n = u32::from(bits) - u32::from(anchors.contains(&(p as u8)));
+            w.put(u64::from(v as u16), n);
+        }
+    };
     match mode {
         4 => {
             indices(1);
@@ -1807,10 +1799,11 @@ fn bc6_index_bits(mode: u8) -> u8 {
 }
 
 fn bc6<'a>(
-    blocks: impl Iterator<Item = Block<'a>>,
-    history: &mut [(Bc6Ep, Bc6Ix); HISTORY],
+    records: impl Iterator<Item = &'a [u8]>,
+    out: impl Iterator<Item = &'a mut [u8]>,
     dictionary: &[(Bc6Ep, Bc6Ix)],
 ) -> Result<(), Error> {
+    let mut history = [(Bc6Ep::default(), Bc6Ix::default()); HISTORY];
     let zero = (
         Bc6Ep::default(),
         Bc6Ix {
@@ -1819,7 +1812,12 @@ fn bc6<'a>(
         },
     );
     let z = |v: u16| (v >> 1) ^ (v & 1).wrapping_neg();
-    for (i, (s, block)) in blocks {
+    let wide = |a: u8, b: u8| {
+        (0..8).fold(0u16, |acc, k| {
+            acc | u16::from(a >> k & 1) << (2 * k) | u16::from(b >> k & 1) << (2 * k + 1)
+        })
+    };
+    for (i, (s, block)) in records.zip(out).enumerate() {
         let (ep_ref, ix_ref) = references(s, true);
         let mode = s[30].wrapping_add(1);
         if !(1..=14).contains(&mode) {
@@ -1837,7 +1835,7 @@ fn bc6<'a>(
         } else {
             (e0, e1)
         };
-        let r = &pick(i, ep_ref, history, dictionary, &zero).0;
+        let r = &pick(i, ep_ref, &history, dictionary, &zero).0;
         let mut ep = Bc6Ep::default();
         // Endpoint 0 at the base precision, the others per channel; the
         // reference is cut by the mask after the sum.
@@ -1861,7 +1859,7 @@ fn bc6<'a>(
             }
             ep.e[3] = ep.e[1];
         }
-        let rx = &pick(i, ix_ref, history, dictionary, &zero).1;
+        let rx = &pick(i, ix_ref, &history, dictionary, &zero).1;
         let bits = bc6_index_bits(mode);
         let mut ix = Bc6Ix {
             mode,
@@ -1894,7 +1892,11 @@ fn bc6<'a>(
             }
         }
         let anchor = if two { ANCHOR2[usize::from(part)] } else { 0 };
-        w.indices(&ix.ix, bits, 1 | (1 << anchor), 1 << (bits - 1));
+        for (p, &v) in ix.ix.iter().enumerate() {
+            let short = p == 0 || p == usize::from(anchor);
+            let v = (v as u16).wrapping_add(1 << (bits - 1));
+            w.put(v.into(), u32::from(bits) - u32::from(short));
+        }
         block.copy_from_slice(&w.v.to_le_bytes());
     }
     Ok(())

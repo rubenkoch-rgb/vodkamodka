@@ -1120,25 +1120,6 @@ pub(crate) fn with_gone<R>(on: bool, f: impl FnOnce() -> R) -> R {
     crate::with_translation_setting(&GONE, on, f)
 }
 
-#[cfg(all(test, panic = "unwind"))]
-#[test]
-fn a_panicking_translation_restores_the_outer_stall_guard() {
-    let failed = std::panic::catch_unwind(|| {
-        without_stall_guard(|| {
-            note_still_wide();
-            with_gone(true, || with_loops_open(true, || panic!("failed translation")));
-        });
-    });
-    assert!(failed.is_err());
-    assert!(!stall_guard_off() && !STILL_WIDE.get() && !gone_on() && !loops_open());
-    let (off, wide) = without_stall_guard(|| {
-        note_still_wide();
-        stall_guard_off()
-    });
-    assert!(off && wide);
-    assert!(!stall_guard_off() && !STILL_WIDE.get());
-}
-
 /// The natural loops of a reducible graph: per header, the blocks of its loop (the header,
 /// and every block that reaches one of its back edges without passing it).
 fn loops(blocks: &[Block]) -> Vec<(usize, Vec<bool>)> {
@@ -2571,3 +2552,53 @@ fn add_regs(op: &Operand, lanes: u8, out: &mut Vec<Reg>) -> Result<(), ()> {
 
 #[cfg(test)]
 mod tests;
+
+// Adapted from hodenbaer's #1505 at bbc4959765855a2c1938f800e5d4c37eae6aa3af.
+#[cfg(all(test, panic = "unwind"))]
+mod worker_unwind {
+    use super::*;
+    use std::panic::{catch_unwind, panic_any};
+
+    fn modes() -> [bool; 4] {
+        [stall_guard_off(), STILL_WIDE.get(), loops_open(), gone_on()]
+    }
+
+    #[test]
+    fn failed_retry_restores_all_four_worker_flags() {
+        assert_eq!(modes(), [false; 4]);
+        let failed = catch_unwind(|| {
+            without_stall_guard(|| {
+                note_still_wide();
+                with_loops_open(true, || with_gone(true, || panic_any(modes())))
+            })
+        })
+        .unwrap_err();
+        assert_eq!(failed.downcast_ref(), Some(&[true; 4]));
+        assert_eq!(modes(), [false; 4]);
+    }
+
+    #[test]
+    fn nested_retry_preserves_the_outer_result_and_reports_its_own_width() {
+        let result = without_stall_guard(|| {
+            note_still_wide();
+            with_loops_open(true, || {
+                with_gone(true, || {
+                    let failed = catch_unwind(|| {
+                        without_stall_guard(|| {
+                            with_loops_open(false, || with_gone(false, || panic_any(modes())))
+                        })
+                    })
+                    .unwrap_err();
+                    assert_eq!(failed.downcast_ref(), Some(&[true, false, false, false]));
+                    assert_eq!(modes(), [true; 4]);
+                    let retry = without_stall_guard(|| 42);
+                    assert_eq!(retry, (42, false));
+                    assert_eq!(modes(), [true; 4]);
+                    retry.0
+                })
+            })
+        });
+        assert_eq!(result, (42, true));
+        assert_eq!(modes(), [false; 4]);
+    }
+}

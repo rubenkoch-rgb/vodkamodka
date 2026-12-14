@@ -24,6 +24,9 @@ fn opt_fence_wait_enabled() -> bool {
 /// Installs the native WaitOnAddress fence wait on the supported retail build
 /// unless disabled via `LARP_OPT_FENCE_WAIT=0` (`larpcity/larp#4477`).
 pub fn fence_wait(blake3_hex: &str, base: usize) {
+    // Cache the switch before title threads run, even with the detour off.
+    #[cfg(feature = "diagnostics")]
+    larp_gpu::fence::waits::enabled();
     if !opt_fence_wait_enabled() {
         return;
     }
@@ -152,6 +155,9 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
             return;
         }
     }
+    // One sample across wakes and retries, excluding spins and the original call.
+    #[cfg(feature = "diagnostics")]
+    let finish_wait = larp_gpu::fence::waits::start_title();
     loop {
         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
         let woken = unsafe {
@@ -159,9 +165,13 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
         };
         observed = value.load(Ordering::Acquire);
         if observed == u64::MAX {
+            #[cfg(feature = "diagnostics")]
+            finish_wait();
             return fallback();
         }
         if fence_reached(observed, expected) {
+            #[cfg(feature = "diagnostics")]
+            finish_wait();
             let hit = if woken { &WAKE_HITS } else { &TIMEOUT_HITS };
             let hits = hit.fetch_add(1, Ordering::Relaxed) + 1;
             if hits == 1 || (hits >= 64 && hits.is_power_of_two()) || hits % 4096 == 0 {
@@ -425,7 +435,7 @@ fn enlarge_render_pools(c: &larp_game::hooks::Capacities, base: usize) -> bool {
 /// at title+0x247AF2D).
 ///
 /// Each set has two RGBA8 buffers in 128x128 tiles of 64 KiB. The title
-/// normally uses a 4K UI plane below 4K and none at 4K. With VI-Ultrawide applied
+/// uses a 4K UI plane below 4K and none at 4K. With VI-Ultrawide applied
 /// the UI can have its own scale, and the leftover check is disabled.
 fn backbuffer_budget(
     c: &larp_game::hooks::Capacities,
@@ -434,85 +444,20 @@ fn backbuffer_budget(
     target: Option<crate::mods::UltrawideTarget>,
 ) {
     let sites = c.backbuffer_budget;
-    // Settings have loaded. Freeze the request for the title's one allocation,
-    // even if frame generation is switched off or on again later.
-    let fg = larp_gpu::dlssfg::reserve_ui_at_startup();
-    let patch = move |(w, h): (u32, u32), ui: Option<(u32, u32)>| {
-        if fg && (w, h) == (3840, 2160) && ui.is_none() && patch_4k_ui_pair(&sites, base) {
-            return (true, true);
-        }
-        // A hosted override already budgets its own UI size. A declined
-        // optional reservation falls through to the ordinary one-pair budget.
-        let ready = patch_backbuffer_budget(&sites, base, w, h, ui);
-        (ready, ready && fg && ui.is_some())
-    };
     let early = budget_now(larp_hle::settings::output_size(), target.is_some())
-        .map(|size| (size, patch(size, None)));
+        .map(|(w, h)| ((w, h), patch_backbuffer_budget(&sites, base, w, h, None)));
     // The first settings apply settles any pending resolution. Patch each
     // site once and only certify the actual output for Series S DLAA.
     larp_hle::settings::on_output(move |w, h| {
         let ((w, h), ui) = backbuffer_target((w, h), target, larp_ultrawide::settle);
-        let (ready, fg_ui) = match early {
-            Some((size, result)) if size == (w, h) => result,
-            Some(_) => (false, false),
-            None => patch((w, h), ui),
+        let ready = match early {
+            Some((size, patched)) => patched && size == (w, h),
+            None => patch_backbuffer_budget(&sites, base, w, h, ui),
         };
         if enlarged && ready {
             larp_hle::dlss::render_pools_ready(w, h);
         }
-        let hud = larp_ultrawide::scaled_ui_applied();
-        let separate = fg_ui || scaled_ui_ready((w, h), ui, ready, hud);
-        if let Some((ui_width, ui_height)) = ui {
-            tracing::info!(
-                width = w, height = h, ui_width, ui_height, hud, budget = ready,
-                separate_if_saved_4k = separate,
-                "ultrawide: resolved output and UI targets"
-            );
-        }
-        separate
     });
-}
-
-// The title also asserts on *unused* space. A partial write of the larger
-// budget followed by disabling the plane would leave one preset unusable.
-// Validate and replace the two adjacent instructions as one patch.
-fn paired_4k_budget(sites: &[(usize, u8, u32); 2]) -> Option<(usize, [u8; 10], [u8; 10])> {
-    let [(at, first, s), (next, second, x)] = *sites;
-    if at.checked_add(5)? != next {
-        return None;
-    }
-    let size = backbuffer_budget_for(3840, 2160, Some((3840, 2160)))?;
-    let code = |a: u32, b: u32| {
-        let mut bytes = [0; 10];
-        bytes[0] = first;
-        bytes[1..5].copy_from_slice(&a.to_le_bytes());
-        bytes[5] = second;
-        bytes[6..10].copy_from_slice(&b.to_le_bytes());
-        bytes
-    };
-    Some((at, code(s, x), code(size, size)))
-}
-
-fn patch_4k_ui_pair(sites: &[(usize, u8, u32); 2], base: usize) -> bool {
-    let Some((at, stock, replacement)) = paired_4k_budget(sites) else { return false };
-    // SAFETY: the matching image's two whole instructions are adjacent and
-    // checked together before the title executes either. On error neither changes.
-    match unsafe { larp_loader::patch(base + at, &stock, &replacement) } {
-        Ok(()) => {
-            tracing::info!("hook: reserved both 4K buffer pairs for DLSS-G on both presets");
-            true
-        }
-        Err(e) => {
-            tracing::warn!("hook: no separate 4K plane for DLSS-G: {e}");
-            false
-        }
-    }
-}
-
-// Only the hosted path supplies a UI size, and only after the resolution
-// patches settled. An unpatched 4K run has room for the output pair alone.
-fn scaled_ui_ready(output: (u32, u32), ui: Option<(u32, u32)>, budget: bool, hud: bool) -> bool {
-    budget && hud && ui.is_some_and(|size| size != output)
 }
 
 /// Even a listed mode can be superseded by the Ultrawide toggle.
@@ -1186,35 +1131,50 @@ static PHASE_INVOKE: AtomicUsize = AtomicUsize::new(0);
 static PHASE_ID: AtomicUsize = AtomicUsize::new(0);
 static PHASE_NAMES: std::sync::OnceLock<Vec<(&'static str, &'static str)>> = std::sync::OnceLock::new();
 
-/// In place of the title's call of a render phase: the same call, with the
-/// phase named to the layer for as long as it records
-/// (`larp_hle::cardzones::title_records`), and a zone on this thread.
+/// Both serial and parallel recording go through here. Raise priority only
+/// for the call itself when requested, leaving deferred replay workers alone.
 extern "system" fn phase_invoke(phase: usize) -> u64 {
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
+    let record = || larp_hle::modules::placement::with_recording_priority(|| original(phase));
+    if !larp_tracy::ON {
+        return record();
+    }
     // SAFETY: the title's record of the phase, which it is about to read.
     let id = unsafe { ((phase + PHASE_ID.load(Ordering::Relaxed)) as *const u32).read_unaligned() };
     let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
     let _zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
     let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
-    let result = original(phase);
+    let result = record();
     larp_hle::cardzones::title_records(before);
     result
 }
 
-/// In a build that is a profiler's client: detours the title's call of a
-/// render phase in the image at `base`, if it is a build we have it for,
-/// so the zones of the card's time are grouped by the phase whose work
-/// they are. Call before the title runs.
+/// Install the phase hook for profiling or opt-in recording priority.
+/// Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !larp_tracy::ON {
+    let priority = larp_hle::modules::placement::recording_priority_enabled();
+    if !larp_tracy::ON && !priority {
         return;
     }
-    const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
     let Some(phases) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases) else {
-        tracing::warn!("hook: none for this build (render phases): {WITHOUT}");
+        tracing::warn!(priority, "hook: no render phase hook for this build");
         return;
     };
+    if larp_tracy::ON {
+        name_phases(phases);
+    }
+    let f = phases.invoke;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, phase_invoke as *const () as usize, &PHASE_INVOKE) } {
+        Ok(()) => tracing::info!(priority, "hook: frame_render_phase_invoke at title+{:#x} (render phases)", f.rva),
+        Err(e) => tracing::warn!(priority, "hook: frame_render_phase_invoke at title+{:#x} not placed: {e}", f.rva),
+    }
+}
+
+/// Group profiler zones by the title's render phase.
+fn name_phases(phases: larp_game::hooks::RenderPhases) {
     PHASE_ID.store(phases.id, Ordering::Relaxed);
     let _ = PHASE_NAMES.set(
         (0..256u32)
@@ -1228,13 +1188,6 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
             })
             .collect(),
     );
-    let f = phases.invoke;
-    // SAFETY: the table is for this exact image (its hash), mapped at
-    // `base`, and no title code runs yet.
-    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, phase_invoke as *const () as usize, &PHASE_INVOKE) } {
-        Ok(()) => tracing::debug!("hook: frame_render_phase_invoke at title+{:#x} (render phases)", f.rva),
-        Err(e) => tracing::warn!("hook: frame_render_phase_invoke at title+{:#x} not placed: {e}; {WITHOUT} (render phases)", f.rva),
-    }
 }
 
 /// `frame_render_phases_create` as it was.
@@ -1247,9 +1200,11 @@ static PHASES_CREATE: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn phases_created() -> u64 {
     // SAFETY: the function as it was; it takes no argument.
     let original: extern "system" fn() -> u64 = unsafe { std::mem::transmute(PHASES_CREATE.load(Ordering::Acquire)) };
-    let result = original();
-    larp_hle::modules::d3d12x::wait_until_all_made();
-    result
+    larp_gpu::pipeline::with_render_phase_preloads(|| {
+        let result = original();
+        larp_hle::modules::d3d12x::wait_until_all_made();
+        result
+    })
 }
 
 /// Detours the routine that builds the title's render phases in the image
@@ -1283,8 +1238,14 @@ static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
+    #[cfg(feature = "diagnostics")]
+    larp_gpu::ticks::entered();
     larp_hle::reflex::tick_begin();
+    #[cfg(feature = "diagnostics")]
+    larp_gpu::ticks::calling();
     let result = original(state);
+    #[cfg(feature = "diagnostics")]
+    larp_gpu::ticks::returned();
     larp_hle::reflex::tick_end();
     result
 }
@@ -1330,6 +1291,10 @@ pub fn reflex(blake3_hex: &str, base: usize) {
         match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, replacement, original) } {
             Ok(()) => {
                 tracing::debug!("hook: {name} at title+{:#x} (Reflex)", f.rva);
+                #[cfg(feature = "diagnostics")]
+                if std::ptr::eq(original, &INGAME_TICK) {
+                    larp_gpu::ticks::configure();
+                }
                 if std::ptr::eq(original, &POST_FRAME_TOKEN) {
                     larp_hle::dlss::render_thread_hooked();
                 }
@@ -3095,20 +3060,6 @@ mod backbuffer_budget_tests {
     }
 
     #[test]
-    fn optional_4k_ui_budget_is_one_checked_pair_of_instructions() {
-        let mut sites = [(123, 0xb8, 82 << 20), (128, 0xb9, 64 << 20)];
-        let (at, stock, replacement) = super::paired_4k_budget(&sites).unwrap();
-        assert_eq!(at, 123);
-        assert_eq!(stock, [0xb8, 0, 0, 0x20, 5, 0xb9, 0, 0, 0, 4]);
-        assert_eq!(replacement, [0xb8, 0, 0, 0, 8, 0xb9, 0, 0, 0, 8]);
-        // Two pairs of 30 x 17 tiles leave 512 KiB, below the 2 MiB limit.
-        let bytes = u32::from_le_bytes(replacement[1..5].try_into().unwrap());
-        assert_eq!(bytes - 4 * 30 * 17 * 65536, 512 << 10);
-        sites[1].0 += 1;
-        assert!(super::paired_4k_budget(&sites).is_none());
-    }
-
-    #[test]
     fn budgets_at_16_10_hold_the_larger_ui_plane() {
         // The output's two buffers and the UI plane's two at 3840x2400, or
         // 3878x2424 (31x19 tiles) with the native-scale pause map adjustment.
@@ -3124,21 +3075,6 @@ mod backbuffer_budget_tests {
         assert_eq!(backbuffer_target(title, pending, || true), ((3440, 1440), Some((6450, 2700))));
         assert_eq!(backbuffer_target(title, pending, || false), (title, None));
         assert_eq!(backbuffer_target(title, None, || panic!("no patcher")), (title, None));
-    }
-
-    #[test]
-    fn a_saved_4k_mode_needs_a_confirmed_ultrawide_ui_budget() {
-        let saved = (3840, 2160);
-        let target = UltrawideTarget { output: (3440, 1440), ui: (5160, 2160), hosted: true };
-        let (output, ui) = backbuffer_target(saved, Some(target), || true);
-        assert_eq!(backbuffer_budget_for(output.0, output.1, ui), Some(128 << 20));
-        assert!(super::scaled_ui_ready(output, ui, true, true));
-        assert!(!super::scaled_ui_ready(output, ui, false, true));
-        assert!(!super::scaled_ui_ready(output, ui, true, false));
-        assert!(!super::scaled_ui_ready(output, Some(output), true, true));
-        let (output, ui) = backbuffer_target(saved, Some(target), || false);
-        assert_eq!(backbuffer_budget_for(output.0, output.1, ui), Some(64 << 20));
-        assert!(!super::scaled_ui_ready(output, ui, true, true));
     }
 
     #[test]

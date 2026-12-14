@@ -8,11 +8,24 @@ export class ShaderStats {
   pipelines: number | null = null
   skipped: number | null = null
   compatibility = false
+  compileLimit: { reason: 'commit' | 'ram', workers: number } | null = null
 
   ingest(text: string): boolean {
+    // This is the cap for new work, independent of progress and the size of the worker pool.
+    if (text === 'COMPILE_LIMIT none 0') {
+      this.compileLimit = null
+      return true
+    }
+    const limit = text.match(/^COMPILE_LIMIT (commit|ram) ([12])$/)
+    if (limit) {
+      this.compileLimit = { reason: limit[1] === 'commit' ? 'commit' : 'ram', workers: Number(limit[2]) }
+      return true
+    }
+
     const prepared = text.match(/^\s*prepared\s+(\d+)\/(\d+) shaders \((\d+) cached, (\d+) newly translated, (\d+) pipelines, (\d+) skipped\)/i)
     if (prepared) {
       const [ok, total, cached, translated, pipelines, skipped] = prepared.slice(1).map(Number)
+      this.compileLimit = null
       this.compatibility = false
       this.done = ok + skipped
       this.total = total
@@ -47,19 +60,9 @@ export class ShaderStats {
     return this.compatibility ? 'Translated' : 'Processed'
   }
 
-  get incomplete(): boolean {
-    return !this.compatibility && this.done != null && this.total != null && this.done < this.total
-  }
-
-  get canAutoPlay(): boolean {
-    // The preparer can exit successfully with no containers or only skips.
-    return this.total != null && this.total > 0 && this.done != null && this.done > (this.skipped ?? 0)
-      && (this.compatibility || this.done === this.total)
-  }
-
   summary(interrupted: boolean, t: (text: string) => string = text => text, locale?: string): string {
-    const incomplete = interrupted || this.incomplete || (this.done != null && this.done <= (this.skipped ?? 0))
-    const parts = [incomplete ? t('Shader preparation incomplete') : t('Last shader preparation')]
+    const incomplete = interrupted || (!this.compatibility && this.done != null && this.total != null && this.done < this.total)
+    const parts = [incomplete ? t('Shader preparation incomplete') : t('Shader preparation finished')]
     if (this.done != null && this.total != null) {
       parts.push(t(this.label) + ' ' + this.done.toLocaleString(locale) + ' / ' + this.total.toLocaleString(locale))
     }

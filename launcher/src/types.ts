@@ -46,13 +46,10 @@ export interface LaunchOptions {
   dlssPreset: string
   dlssInt8: string
   rt: string
-  autoMipBias: boolean
   mipBias: number | null
-  anisotropy: 'default' | '2' | '4' | '8' | '16'
   subrenderWorkers: number
   lazyPipelines: boolean
   prepareMode: 'full' | 'balanced' | 'fast'
-  shaderWorkers: number | null
   perfOverlay: boolean
   hidePipelineBanner: boolean
   autoMinimize: boolean
@@ -63,7 +60,6 @@ export interface LaunchOptions {
   vsync: boolean
   asyncCompute: boolean
   weatherFix: boolean
-  waterResolve: boolean
   gpuCrashDiagnostics: boolean
   dsInput: 'auto' | 'native' | 'sdl'
   dsTriggers: boolean
@@ -71,7 +67,6 @@ export interface LaunchOptions {
   dsLightbar: string
   dsHaptics: boolean
   dstorageCacheGb: number | null
-  frameGenerationUi: boolean
   useMfgUnlocker: boolean
   mfgUnlocker: string
 }
@@ -145,8 +140,7 @@ export interface ProcessStatus {
   total: number | null
   failed: boolean
   cancelled: boolean
-  startupError: 'agility' | 'gameBuild' | 'gameImage' | null
-  gpuDeviceReason: string | null
+  startupError: 'agility' | 'gameBuild' | 'enhancedBarriers' | { d3d12: number } | null
 }
 
 export interface LogLine {
@@ -207,9 +201,9 @@ export interface Bindings {
 }
 
 export interface BindingsPayload {
-  path: string
-  exists: boolean
-  bindings: Bindings
+  source: { path: string; digest: string | null }
+  bindings: Bindings | null
+  error: string | null
 }
 
 export interface SetupCheck {

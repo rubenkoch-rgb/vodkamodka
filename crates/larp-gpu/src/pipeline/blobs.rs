@@ -13,7 +13,7 @@
 //! it had compiled (two runs compiled the same 2,500 one after
 //! the other).
 //!
-//! - An entry is `<host folder>/<first two hex digits>/<the rest>` beside the
+//! - An entry is `blobs/<first two hex digits>/<the rest>` beside the
 //!   library's file: a header of ours (a tag, the blob's length and a hash
 //!   of it), then the host's blob. A file that is short, of another tag or
 //!   whose hash does not match is counted as damaged and taken as absent.
@@ -56,7 +56,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-/// The cache's folder for pipelines: the host's blob folder under it, the
+/// The cache's folder for pipelines: the entries in `blobs/` under it, the
 /// lists of the title's creations (`super::created`) beside them.
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 
@@ -71,76 +71,26 @@ pub(crate) fn dir() -> Option<&'static PathBuf> {
     DIR.get()
 }
 
-struct EntryFolder {
-    path: PathBuf,
-    allow_skips: bool,
-}
-
-impl EntryFolder {
-    fn known(path: PathBuf) -> Self {
-        Self { path, allow_skips: true }
-    }
-
-    fn hint_dir(&self) -> Option<&Path> {
-        self.allow_skips.then_some(self.path.as_path())
-    }
-}
-
-static ENTRIES: OnceLock<EntryFolder> = OnceLock::new();
-
-/// Keep PIX and vkd3d-proton's existing folders. Native D3D12 blobs
-/// depend on both the adapter and the user-mode driver version.
-fn entry_folder() -> Option<&'static EntryFolder> {
-    let dir = DIR.get()?;
-    if let Some(folder) = ENTRIES.get() {
-        return Some(folder);
-    }
-    if crate::pix::capturing() {
-        return Some(ENTRIES.get_or_init(|| EntryFolder::known(dir.join("blobs-pix"))));
-    }
-    if crate::host::on_wine() {
-        return Some(ENTRIES.get_or_init(|| {
-            EntryFolder::known(match vkd3d_host() {
-                Some(host) => dir.join(format!("blobs-{host}")),
-                None => dir.join("blobs"),
-            })
-        }));
-    }
-    windows_entries(dir, &ENTRIES, crate::host::pipeline_cache_adapter())
-}
-
-fn windows_entries<'a>(
-    dir: &Path,
-    cache: &'a OnceLock<EntryFolder>,
-    adapter: Option<(u32, u32, Option<u64>)>,
-) -> Option<&'a EntryFolder> {
-    // A lookup before device selection must leave the choice open.
-    let (vendor, device, driver) = adapter?;
-    Some(cache.get_or_init(|| {
-        let Some(v) = driver.filter(|&v| v != 0) else {
-            // Still let D3D12 load or reject the blob on every creation.
-            tracing::warn!(vendor, device, "pipeline blobs: driver version unavailable, checking blobs with D3D12");
-            return EntryFolder {
-                path: dir.join(format!("blobs-{vendor:04x}-{device:04x}-unknown")),
-                allow_skips: false,
-            };
-        };
-        // The old shared `blobs/` has no reliable identity. Leave it intact.
-        let folder = format!(
-            "blobs-{vendor:04x}-{device:04x}-{}.{}.{}.{}",
-            v >> 48,
-            (v >> 32) & 0xffff,
-            (v >> 16) & 0xffff,
-            v & 0xffff
-        );
-        tracing::info!(%folder, "pipeline blobs: using adapter and driver cache");
-        EntryFolder::known(dir.join(folder))
-    }))
-}
-
-/// Reading and writing blobs always goes through D3D12.
+/// The entries' folder: one of its own with the GPU capture library in
+/// the process, which the host takes no other run's pipelines with
+/// (`crate::pix`), and under vkd3d-proton one for each host the blobs are
+/// made for ([`vkd3d_host`]).
 fn entries() -> Option<&'static Path> {
-    Some(&entry_folder()?.path)
+    static ENTRIES: OnceLock<PathBuf> = OnceLock::new();
+    let dir = DIR.get()?;
+    Some(
+        ENTRIES
+            .get_or_init(|| {
+                if crate::pix::capturing() {
+                    dir.join("blobs-pix")
+                } else if let Some(host) = vkd3d_host() {
+                    dir.join(format!("blobs-{host}"))
+                } else {
+                    dir.join("blobs")
+                }
+            })
+            .as_path(),
+    )
 }
 
 /// Under vkd3d-proton, what it takes a cached blob by, as 16 hex digits:
@@ -269,7 +219,8 @@ pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
 
 /// The pipeline creations running now: thread, what (load, make), the
 /// pipeline, and since when (`crate::host::now_us`).
-static CALLS: Mutex<Vec<(u32, &'static str, String, u64)>> = Mutex::new(Vec::new());
+type DriverCall = (u32, &'static str, String, u64);
+static CALLS: Mutex<Vec<DriverCall>> = Mutex::new(Vec::new());
 
 thread_local! {
     /// The pipeline this thread is making (its shaders), for [`CALLS`].
@@ -316,10 +267,30 @@ impl Drop for Call {
 /// For the report when the host device is removed: the pipeline creations
 /// running at that moment.
 pub(crate) fn removal_note() -> String {
+    let calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+    describe_calls(&calls, 0)
+}
+
+/// The progress thread must not wait on a worker or format under its lock.
+pub(super) fn stall_note() -> String {
+    stall_snapshot(&CALLS)
+}
+
+fn stall_snapshot(registry: &Mutex<Vec<DriverCall>>) -> String {
+    let Ok(calls) = registry.try_lock() else {
+        return "pipeline calls unavailable".into();
+    };
+    let visible = calls.len().min(4);
+    let omitted = calls.len() - visible;
+    let snapshot = calls[..visible].to_vec();
+    drop(calls);
+    describe_calls(&snapshot, omitted)
+}
+
+fn describe_calls(calls: &[DriverCall], omitted: usize) -> String {
     use std::fmt::Write;
     let now = crate::host::now_us();
     let mut text = String::from("pipelines: ");
-    let calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
     if calls.is_empty() {
         text.push_str("no creation running");
     }
@@ -330,6 +301,9 @@ pub(crate) fn removal_note() -> String {
             if i == 0 { "" } else { ", " },
             now.saturating_sub(*since) as f64 / 1000.0
         );
+    }
+    if omitted > 0 {
+        let _ = write!(text, ", {omitted} more");
     }
     text
 }
@@ -501,9 +475,9 @@ pub(crate) fn take_last_name() -> Option<String> {
     LAST_NAME.with(|name| name.borrow_mut().take())
 }
 
-/// Only a known host can use the manifest or skip creation during warm-up.
+/// The folder this run's blobs are kept in, if a cache folder is configured.
 pub(crate) fn entries_dir() -> Option<&'static Path> {
-    entry_folder()?.hint_dir()
+    entries()
 }
 
 /// `make`'s result and whether it was passed over: with `warming`, a
@@ -540,55 +514,23 @@ fn pass_over_if_on_disk(kind: &str, name: &str) -> bool {
     false
 }
 
-/// A manifest hit in the existing index needs neither a text name nor
-/// the writer queue's lock. A miss must still go through [`on_disk`]:
-/// a writer may have moved the blob from the queue to the index in between.
-pub(super) fn manifest_on_disk(key: &[u8; 16]) -> bool {
-    entries_dir().is_some() && manifest_candidate(DISK_INDEX.get(), key, on_disk)
-}
-
-fn manifest_candidate(index: Option<&DiskIndex>, key: &[u8; 16], fallback: impl FnOnce(&str) -> bool) -> bool {
-    index.is_some_and(|index| index.contains(key)) || fallback(&super::manifest::to_hex(key))
-}
-
 /// Whether the entry named `name` is queued for the writer or on disk at
 /// its full header's length (a damaged one is found when it is read).
 pub(crate) fn on_disk(name: &str) -> bool {
-    let Some(dir) = entries_dir() else { return false };
     if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
         return true;
     }
+    let Some(dir) = entries() else { return false };
     if let Some(key) = parse_hex(name) {
         return disk_index(dir).contains(&key);
     }
     std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
 }
 
-/// The synchronous creation call borrows the payload. Only the writer's
-/// queue shares it. Keep a validated file in its original allocation.
-enum Blob {
-    Queued(Arc<[u8]>),
-    File(Vec<u8>),
-}
-
-impl Blob {
-    fn from_file(bytes: Vec<u8>) -> Option<Self> {
-        validated_payload(&bytes)?;
-        Some(Self::File(bytes))
-    }
-
-    fn payload(&self) -> &[u8] {
-        match self {
-            Self::Queued(bytes) => bytes,
-            Self::File(bytes) => &bytes[HEADER..],
-        }
-    }
-}
-
 /// What [`read`] found for a pipeline.
 enum Found {
     /// The host's blob.
-    Blob(Blob),
+    Blob(Arc<[u8]>),
     /// No entry.
     Absent,
     /// An entry that is short, of another tag or whose hash does not match.
@@ -598,7 +540,7 @@ enum Found {
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(name: &str) -> Found {
     if let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
-        return Found::Blob(Blob::Queued(Arc::clone(blob)));
+        return Found::Blob(blob.clone());
     }
     let Some(dir) = entries() else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
@@ -607,7 +549,8 @@ fn read(name: &str) -> Found {
     let found = match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
-        Ok(bytes) => Blob::from_file(bytes).map_or(Found::Damaged, Found::Blob),
+        Ok(bytes) => validated_payload(&bytes)
+            .map_or(Found::Damaged, |payload| Found::Blob(Arc::from(payload))),
     };
     COUNTS.read.add(began.elapsed());
     found
@@ -618,7 +561,7 @@ fn read(name: &str) -> Found {
 pub(super) fn valid_payload(name: &str) -> bool {
     // Check the file in place without building a second, resident PSO.
     use std::io::Read;
-    let Some(dir) = entries_dir() else { return false };
+    let Some(dir) = entries() else { return false };
     let Ok(mut file) = std::fs::File::open(path_of(dir, name)) else { return false };
     let mut header = [0u8; HEADER];
     if file.read_exact(&mut header).is_err() || &header[..8] != TAG {
@@ -693,25 +636,56 @@ struct Counts {
     blob_bytes: [AtomicU64; 3],
 }
 
-static COUNTS: Counts = Counts {
-    absent: AtomicU64::new(0),
-    damaged: AtomicU64::new(0),
-    written: AtomicU64::new(0),
-    written_bytes: AtomicU64::new(0),
-    write_failed: AtomicU64::new(0),
-    blob_failed: AtomicU64::new(0),
-    queue: AtomicU64::new(0),
-    queue_peak: AtomicU64::new(0),
-    queue_bytes_peak: AtomicU64::new(0),
-    no_room: AtomicU64::new(0),
-    room_wait: Timed::new(),
-    write: Timed::new(),
-    get_blob: Timed::new(),
-    read: Timed::new(),
-    with_blob: [const { Timed::new() }; 3],
-    without: [const { Timed::new() }; 3],
-    blob_bytes: [const { AtomicU64::new(0) }; 3],
-};
+impl Counts {
+    const fn new() -> Self {
+        Self {
+            absent: AtomicU64::new(0),
+            damaged: AtomicU64::new(0),
+            written: AtomicU64::new(0),
+            written_bytes: AtomicU64::new(0),
+            write_failed: AtomicU64::new(0),
+            blob_failed: AtomicU64::new(0),
+            queue: AtomicU64::new(0),
+            queue_peak: AtomicU64::new(0),
+            queue_bytes_peak: AtomicU64::new(0),
+            no_room: AtomicU64::new(0),
+            room_wait: Timed::new(),
+            write: Timed::new(),
+            get_blob: Timed::new(),
+            read: Timed::new(),
+            with_blob: [const { Timed::new() }; 3],
+            without: [const { Timed::new() }; 3],
+            blob_bytes: [const { AtomicU64::new(0) }; 3],
+        }
+    }
+
+    fn cache_summary(
+        &self,
+        shader: (u64, u64, u64),
+        loaded_with_blob: u64,
+        made_without: u64,
+        refused: &Mutex<BTreeMap<i32, u64>>,
+    ) -> CacheSummary {
+        let refused: u64 = refused.lock().unwrap_or_else(|e| e.into_inner()).values().sum();
+        CacheSummary {
+            shader_hits: shader.0,
+            shader_misses: shader.1,
+            shader_store_failures: shader.2,
+            loaded_with_blob,
+            made_without,
+            no_entry: self.absent.load(Relaxed),
+            damaged: self.damaged.load(Relaxed),
+            refused,
+            written: self.written.load(Relaxed),
+            pending_writes: self.queue.load(Relaxed),
+            write_failed: self.write_failed.load(Relaxed),
+            no_blob_from_host: self.blob_failed.load(Relaxed),
+            not_kept_no_room: self.no_room.load(Relaxed),
+        }
+    }
+}
+
+static COUNTS: Counts = Counts::new();
 
 /// Blobs the host refused at creation, by result code.
 static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
@@ -760,16 +734,15 @@ pub(super) fn pipeline(
     let began = Instant::now();
     let (found, replace) = match read(name) {
         Found::Blob(blob) => {
-            let payload = blob.payload();
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
-                create(Attempt { name, cached: Some(payload) })
+                create(Attempt { name, cached: Some(&blob) })
             };
             match made {
                 Ok(pso) => {
                     COUNTS.with_blob[kind].add(created.elapsed());
-                    COUNTS.blob_bytes[kind].fetch_add(payload.len() as u64, Relaxed);
+                    COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
                         format!(
@@ -827,7 +800,7 @@ pub(super) fn pipeline(
             began.elapsed().as_secs_f64() * 1e3
         )
     });
-    if entries().is_none() {
+    if DIR.get().is_none() {
         return Ok(pso);
     }
     let asked = Instant::now();
@@ -1193,8 +1166,8 @@ fn write(dir: &Path, index: &DiskIndex, name: &str, blob: &[u8], replace: bool) 
     }
 }
 
-/// Called once a second by the host's sweep: at most
-/// every 20 s, checkpoint new pipelines, blobs and warm manifest mappings.
+/// The host's sweep checks once per second. Start a save at most every
+/// 20 s here, including a rebuilt manifest that only reused existing blobs.
 pub(crate) fn save_soon() {
     static LAST: AtomicU64 = AtomicU64::new(0);
     static WRITTEN: AtomicU64 = AtomicU64::new(0);
@@ -1203,29 +1176,82 @@ pub(crate) fn save_soon() {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
-    if !super::created::waiting() && WRITTEN.load(Relaxed) == written && !super::manifest::waiting() {
+    if WRITTEN.load(Relaxed) == written && !metadata_pending() {
         return;
     }
     LAST.store(now, Relaxed);
     WRITTEN.store(written, Relaxed);
+    request_save();
+}
+
+fn metadata_pending() -> bool {
+    super::created::waiting() || super::manifest::waiting()
+}
+
+/// Cumulative shader-translation and pipeline-blob cache counts since start
+/// (`pending_writes` is the live writer queue depth). Non-destructive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CacheSummary {
+    shader_hits: u64,
+    shader_misses: u64,
+    shader_store_failures: u64,
+    loaded_with_blob: u64,
+    made_without: u64,
+    no_entry: u64,
+    damaged: u64,
+    refused: u64,
+    written: u64,
+    pending_writes: u64,
+    write_failed: u64,
+    no_blob_from_host: u64,
+    not_kept_no_room: u64,
+}
+
+/// The first drain may occur either before or after the render-phase fence.
+/// Report cumulative totals at both, without draining counters or flushing the writer.
+pub(super) fn report_cache_reuse(checkpoint: &'static str) {
+    let (shader_hits, shader_misses) = crate::shader_cache::counts();
+    let summary = COUNTS.cache_summary(
+        (shader_hits, shader_misses, crate::shader_cache::store_failures()),
+        LOADED.load(Relaxed),
+        MADE.load(Relaxed),
+        &REFUSED,
+    );
+    // Normal launcher logs use info. Distinguish a manifest refresh
+    // from driver refusals or a cache that cannot be persisted.
+    tracing::info!(
+        checkpoint,
+        shader_hits = summary.shader_hits,
+        shader_misses = summary.shader_misses,
+        shader_store_failures = summary.shader_store_failures,
+        loaded_with_blob = summary.loaded_with_blob,
+        made_without = summary.made_without,
+        no_entry = summary.no_entry,
+        damaged = summary.damaged,
+        refused = summary.refused,
+        written = summary.written,
+        pending_writes = summary.pending_writes,
+        write_failed = summary.write_failed,
+        no_blob_from_host = summary.no_blob_from_host,
+        not_kept_no_room = summary.not_kept_no_room,
+        "pipelines: {checkpoint} cache reuse"
+    );
+}
+
+/// Checkpoint a short startup even if the next sweep or normal exit
+/// never happens. The progress thread never waits for disk I/O.
+pub(super) fn startup_drained() {
+    if metadata_pending() {
+        request_save();
+    }
+    report_cache_reuse("startup");
+}
+
+fn request_save() {
     // The flag has the next writer to take a job save first
     // ([`run_writer`]); the job wakes one if all are idle.
     CREATED_WANTED.store(true, Release);
     send(Job::Created);
-}
-
-/// The driver's actual creation attempts through the end of startup.
-/// A manifest skip never calls the driver and has a separate counter.
-pub(super) fn report_startup_cache() {
-    let refused: u64 = REFUSED.lock().unwrap_or_else(|e| e.into_inner()).values().sum();
-    tracing::info!(
-        loaded_with_blob = LOADED.load(Relaxed),
-        created_without_blob = MADE.load(Relaxed),
-        missing_blob = COUNTS.absent.load(Relaxed),
-        damaged_blob = COUNTS.damaged.load(Relaxed),
-        refused_blob = refused,
-        "pipeline blobs: startup cache results"
-    );
 }
 
 /// At the end (`end_title`): waits up to 2 s for the
@@ -1302,77 +1328,64 @@ pub(crate) fn report() {
 mod tests {
     use super::*;
 
-    const DRIVER: u64 = (32 << 48) | (16 << 16) | 2140;
-
     #[test]
-    #[ignore = "requires a native Windows D3D12 hardware adapter, run separately with --exact"]
-    fn windows_cache_identity_matches_the_live_device() {
-        use windows::Win32::Graphics::Dxgi::*;
-        use windows::core::Interface as _;
+    fn cache_summary_reads_cumulative_counters_without_resetting() {
+        let counts = Counts::new();
+        counts.absent.store(2, Relaxed);
+        counts.damaged.store(1, Relaxed);
+        counts.written.store(3, Relaxed);
+        counts.queue.store(1, Relaxed);
+        counts.write_failed.store(1, Relaxed);
+        counts.blob_failed.store(2, Relaxed);
+        counts.no_room.store(1, Relaxed);
+        let refused = Mutex::new(BTreeMap::from([(0x8007_0057_u32 as i32, 1), (0x887A_0021_u32 as i32, 2)]));
 
-        assert!(!crate::host::on_wine());
-        assert!(crate::host::pipeline_cache_adapter().is_none());
-        let host = crate::host::offline_host().expect("D3D12 hardware adapter");
-        let identity = crate::host::pipeline_cache_adapter().expect("selected adapter");
-        // SAFETY: resolve the live device's LUID through an independent factory.
-        let (desc, driver) = unsafe {
-            let factory = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
-            let adapter = factory.EnumAdapterByLuid::<IDXGIAdapter3>(host.device.GetAdapterLuid()).unwrap();
-            (adapter.GetDesc1().unwrap(), adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok())
-        };
-        assert_eq!(identity, (desc.VendorId, desc.DeviceId, driver.map(|v| v as u64)));
-        let cache = OnceLock::new();
-        let folder = windows_entries(Path::new("pipelines"), &cache, Some(identity)).unwrap();
-        assert_eq!(folder.hint_dir().is_some(), driver.is_some_and(|v| v != 0));
-        println!("D3D12 pipeline cache folder {}", folder.path.display());
+        let first = counts.cache_summary((1200, 3, 1), 3806, 4, &refused);
+        let again = counts.cache_summary((1200, 3, 1), 3806, 4, &refused);
+        assert_eq!(first, again);
+        assert_eq!(
+            first,
+            CacheSummary {
+                shader_hits: 1200,
+                shader_misses: 3,
+                shader_store_failures: 1,
+                loaded_with_blob: 3806,
+                made_without: 4,
+                no_entry: 2,
+                damaged: 1,
+                refused: 3,
+                written: 3,
+                pending_writes: 1,
+                write_failed: 1,
+                no_blob_from_host: 2,
+                not_kept_no_room: 1,
+            }
+        );
+        assert_eq!(refused.lock().unwrap().len(), 2);
+
+        counts.written.store(4, Relaxed);
+        counts.queue.store(0, Relaxed);
+        *refused.lock().unwrap().entry(0x887A_0020_u32 as i32).or_default() += 1;
+        let after_second_batch = counts.cache_summary((1850, 5, 2), 6035, 6, &refused);
+        assert_eq!(after_second_batch.loaded_with_blob, 6035);
+        assert_eq!(after_second_batch.made_without, 6);
+        assert_eq!(after_second_batch.shader_hits, 1850);
+        assert_eq!(after_second_batch.shader_misses, 5);
+        assert_eq!(after_second_batch.shader_store_failures, 2);
+        assert_eq!(after_second_batch.refused, 4);
+        assert_eq!(after_second_batch.written, 4);
+        assert_eq!(after_second_batch.pending_writes, 0);
+        assert_eq!(refused.lock().unwrap().len(), 3);
     }
 
     #[test]
-    fn windows_cache_waits_for_the_adapter_and_checks_unknown_drivers_on_load() {
-        let root = Path::new("pipelines");
-        for driver in [None, Some(0)] {
-            let cache = OnceLock::new();
-            assert!(windows_entries(root, &cache, None).is_none());
-            assert!(cache.get().is_none());
-            let folder = windows_entries(root, &cache, Some((0x10de, 0x2705, driver))).unwrap();
-            assert_eq!(folder.path, root.join("blobs-10de-2705-unknown"));
-            assert!(folder.hint_dir().is_none());
-        }
-    }
-
-    #[test]
-    fn windows_cache_separates_drivers_and_adapters_from_the_old_shared_folder() -> std::io::Result<()> {
-        let root = std::env::temp_dir().join(format!("larp-blob-adapter-{}", std::process::id()));
-        std::fs::create_dir(&root)?;
-        let legacy = root.join("blobs");
-        std::fs::create_dir(&legacy)?;
-        let folder = |vendor, device, driver| {
-            let cache = OnceLock::new();
-            let folder = windows_entries(&root, &cache, Some((vendor, device, Some(driver)))).unwrap();
-            folder.hint_dir().unwrap().to_path_buf()
-        };
-        let current = || folder(0x10de, 0x2705, DRIVER);
-        let scoped = root.join("blobs-10de-2705-32.0.16.2140");
-        let name = "00000000000000000000000000000001";
-        let key = parse_hex(name).unwrap();
-        let file = path_of(&legacy, name);
-        std::fs::create_dir(file.parent().unwrap())?;
-        let bytes = [header(b"legacy").as_slice(), b"legacy"].concat();
-        std::fs::write(&file, &bytes)?;
-
-        assert_eq!(current(), scoped);
-        assert!(DiskIndex::scan(&legacy).contains(&key));
-        assert!(!DiskIndex::scan(&current()).contains(&key));
-        assert_ne!(folder(0x10de, 0x2705, DRIVER + 1), scoped);
-        assert_ne!(folder(0x10de, 0x2706, DRIVER), scoped);
-        assert_ne!(folder(0x1002, 0x2705, DRIVER), scoped);
-
-        assert_eq!(std::fs::read(&file)?, bytes);
-
-        std::fs::remove_file(&file)?;
-        std::fs::remove_dir(file.parent().unwrap())?;
-        std::fs::remove_dir(legacy)?;
-        std::fs::remove_dir(root)
+    fn stalled_driver_snapshot_is_bounded_and_never_waits_for_the_registry() {
+        let calls = Mutex::new((0..6).map(|i| (i, "make", format!("key-{i}"), 0)).collect());
+        let held = calls.lock().unwrap();
+        assert_eq!(stall_snapshot(&calls), "pipeline calls unavailable");
+        drop(held);
+        let note = stall_snapshot(&calls);
+        assert!(note.contains("key-3") && !note.contains("key-4") && note.ends_with("2 more"));
     }
 
     #[test]
@@ -1383,52 +1396,6 @@ mod tests {
             assert!(!skipped && !passed);
             assert_eq!(take_last_name().as_deref(), (kind != "compute").then_some("name"));
         }
-    }
-
-    #[test]
-    fn cached_payload_borrows_the_validated_file_or_shared_writer_bytes() {
-        let payload = b"compiled pipeline";
-        let file = [header(payload).as_slice(), payload.as_slice()].concat();
-        let ptr = file[HEADER..].as_ptr();
-        let blob = Blob::from_file(file).unwrap();
-        assert_eq!(blob.payload(), payload);
-        assert_eq!(blob.payload().as_ptr(), ptr);
-
-        let shared: Arc<[u8]> = Arc::from(payload.as_slice());
-        let queued = Blob::Queued(Arc::clone(&shared));
-        assert_eq!(queued.payload().as_ptr(), shared.as_ptr());
-        drop(shared);
-        assert_eq!(queued.payload(), payload);
-
-        let mut damaged = [header(payload).as_slice(), payload.as_slice()].concat();
-        for at in [0, TAG.len(), HEADER - 1, HEADER] {
-            damaged[at] ^= 1;
-            assert!(Blob::from_file(damaged.clone()).is_none());
-            damaged[at] ^= 1;
-        }
-        damaged.truncate(damaged.len() - 1);
-        assert!(Blob::from_file(damaged).is_none());
-        assert!(Blob::from_file(header(b"").to_vec()).is_none());
-    }
-
-    #[test]
-    fn manifest_hits_use_the_binary_index_and_misses_recheck_the_queue_and_disk() {
-        let name = "01ef23456789abcdef0123456789abcf";
-        let key = parse_hex(name).unwrap();
-        let index = DiskIndex(std::array::from_fn(|_| RwLock::new(HashSet::new())));
-        // Before the scan, or with a queued blob only, use the normal lookup.
-        assert!(manifest_candidate(None, &key, |candidate| candidate == name));
-        assert!(manifest_candidate(Some(&index), &key, |candidate| candidate == name));
-        assert!(!manifest_candidate(Some(&index), &key, |_| false));
-
-        // The writer finished after our first probe and left the queue.
-        assert!(manifest_candidate(Some(&index), &key, |candidate| {
-            index.insert(key);
-            index.contains(&parse_hex(candidate).unwrap())
-        }));
-        assert!(manifest_candidate(Some(&index), &key, |_| panic!("unnecessary queue lookup")));
-        index.remove(&key);
-        assert!(!manifest_candidate(Some(&index), &key, |_| false));
     }
 
     #[test]
@@ -1476,8 +1443,6 @@ mod tests {
     fn flush_waits_for_writes_on_every_shard() -> std::io::Result<()> {
         let root = std::env::temp_dir().join(format!("larp-blob-writers-{}", std::process::id()));
         std::fs::create_dir(&root)?;
-        // Exercise the real writers without requiring a graphics device.
-        ENTRIES.get_or_init(|| EntryFolder::known(root.join("blobs-test")));
         use_pipeline_cache(root.clone());
         let dir = entries().expect("pipeline cache has an entries directory");
         assert!(dir.starts_with(&root));
@@ -1500,10 +1465,7 @@ mod tests {
                 name.as_bytes()
             };
             assert_eq!(validated_payload(&bytes), Some(expected));
-            let Found::Blob(blob) = read(name) else { panic!("missing completed blob") };
-            assert_eq!(blob.payload(), expected);
             assert!(on_disk(name));
-            assert!(manifest_on_disk(&parse_hex(name).unwrap()));
             assert!(valid_payload(name));
             if name == last {
                 // A stale index entry or a file with the right length is not enough.
@@ -1511,11 +1473,9 @@ mod tests {
                 damaged[HEADER] ^= 1;
                 std::fs::write(&path, damaged)?;
                 assert!(!valid_payload(name));
-                assert!(matches!(read(name), Found::Damaged));
             }
             std::fs::remove_file(path)?;
             assert!(!valid_payload(name));
-            assert!(matches!(read(name), Found::Absent));
         }
         std::fs::remove_dir(dir.join("00"))?;
         std::fs::remove_dir(dir)?;

@@ -745,15 +745,6 @@ pub fn without_live_quads<T>(f: impl FnOnce() -> T) -> T {
     crate::with_translation_setting(&LIVE_QUADS, false, f)
 }
 
-#[cfg(all(test, panic = "unwind"))]
-#[test]
-fn live_quads_survive_a_failed_non_pixel_translation() {
-    assert!(LIVE_QUADS.get());
-    let failed = std::panic::catch_unwind(|| without_live_quads(|| panic!("failed translation")));
-    assert!(failed.is_err());
-    assert!(LIVE_QUADS.get());
-}
-
 /// Builds the per-lane form of `program`.
 pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
     structure_wide(program, &HashSet::new())
@@ -1872,5 +1863,30 @@ fn check_reducible(p: &Program, order: &[usize], index: &[usize]) -> Result<(), 
             what: "irreducible control flow",
         }),
         None => Ok(()),
+    }
+}
+
+// Adapted from hodenbaer's #1505 at bbc4959765855a2c1938f800e5d4c37eae6aa3af.
+#[cfg(all(test, panic = "unwind"))]
+mod worker_unwind {
+    use super::{LIVE_QUADS, without_live_quads};
+    use std::panic::{catch_unwind, panic_any};
+
+    #[test]
+    fn live_quads_return_only_after_the_outer_scope_exits() {
+        let fail_translation = || {
+            let failed =
+                catch_unwind(|| without_live_quads(|| panic_any(LIVE_QUADS.get()))).unwrap_err();
+            assert_eq!(failed.downcast_ref(), Some(&false));
+        };
+        assert!(LIVE_QUADS.get());
+        without_live_quads(|| {
+            fail_translation();
+            assert!(!LIVE_QUADS.get());
+        });
+        assert!(LIVE_QUADS.get());
+
+        fail_translation();
+        assert!(LIVE_QUADS.get());
     }
 }

@@ -344,8 +344,8 @@ pub enum Outcome {
 /// Has the bit in this program's profile (the module's comment), saying
 /// what was found or done.
 pub fn ensure() -> Outcome {
-    // GPU tests create real devices. Never add a test executable or change
-    // a persistent driver setting while probing a pipeline or adapter.
+    // GPU unit tests can create a real host. Keep the test executable out
+    // of the driver's settings database (hodenbaer #1496, 15fe5a33).
     if cfg!(test) {
         return Outcome::NotHere("driver profile changes disabled in GPU tests".to_owned());
     }
