@@ -229,6 +229,7 @@ Optional environment variables for troubleshooting are listed below. Restart the
 | `LARP_PIPELINE_BANNER=startup` | Show compilation progress only during startup. The launcher's hide option still takes precedence. |
 | `LARP_KEEP_GRAPHICS_PIPELINES=base` | Keep extra base pipelines in RAM. `all` adds quad variants. Both can increase startup time and memory use. Extra retention stops below 4 GiB of physical or commit headroom. Leave unset for selective preloading. |
 | `LARP_RR_PREWARM_SR=0` | Skip early creation of the fallback upscaler on high-memory GPUs. |
+| `LARP_LEAN_SHADERS=<hash>,<hash>` | Run pipelines with the listed shader hashes without promoted bindings or shader replacements, on any GPU. No Prepare Shaders run is needed. Use it to find the shaders behind an artifact that `LARP_PROMOTE_BINDINGS=0` removes; see [Visual regression checks](docs/visual-regression.md#narrowing-down-promoted-binding-artifacts). |
 | `LARP_DLSS_KEEP_SR=0` | Release Super Resolution while Ray Reconstruction is active to conserve VRAM. A transition can take longer. |
 | `LARP_FSR_AUTO_EXPOSURE=0` | Make the FSR upscaler context without FSR's automatic exposure, which the game asks for (`flags=0x29`). Try it if HDR brightness pumps between light and dark. `LARP_FSR_PRE_EXPOSURE=<number>` replaces the pre-exposure of each upscale. Both unset by default; the line `FSR: the title's upscaler context made` logs `auto_exposure` and `pre_exposure`. From larpcity/larp #1206. |
 
