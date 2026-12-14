@@ -14,6 +14,24 @@ On top of 0.7.3-amd.1, open VODKA pull requests that touch Radeon RX 7000 pictur
 - #2192, #2169: no FSR context creation, dispatch or FidelityFX version discovery on a removed
   device, so a driver reset ends with a clean error instead of a second fault.
 
+Ported from larpcity/larp and larp-amd, built and swept on the RX 7900 XTX (all 26,148 programs
+translate, all 25,758 pipelines compile, no compiler crash):
+- `LARP_FSR_AUTO_EXPOSURE=0` and `LARP_FSR_PRE_EXPOSURE=<number>` (larpcity #1206): opt-in, for
+  brightness pumping; the game asks FSR for automatic exposure (`flags=0x29`). Unset keeps the
+  title's flags.
+- A tabled raw view's shift is read from t253, not its packed bits (larpcity 3bc997b1): black
+  flickering blocks.
+- `CS_Emit_Static_Sphere` (`06cf47dbd76827cd`) joins the guarded idle LDS reads (larpcity 94d17b14).
+- Streamed geometry is committed whole on cards with 14 GiB or more instead of tile-mapped
+  (larpcity #5499), against streaming hitches; `LARP_GEOMETRY_WHOLE=0` turns it off.
+- `LARP_LOOP_EXIT` on by default on RDNA 3 under Windows (larp-amd ca64b8f7): loops leave through
+  their own exit at the iteration limit, fewer live registers in AMD's compiler. `LARP_JOIN_EDGES`
+  from the same change stays opt-in: it crashed the driver's compiler on three decal programs.
+  Both key the shader cache, so shaders are translated again once.
+
+Diagnostics: info lines name where the interface is composited when no HUD-less colour is copied,
+and how many planes frame generation is given over the picture.
+
 Checked and already in 0.7.3: #2060 (ray query fields read only after a hit). Taken and reverted: #2209 (shoreline float textures kept separate with extra flags): the first
 run on the RX 7900 XTX showed red water with it, and its author had not tested it in game. Not taken: #2259
 (shadow reconstruction, tested on NVIDIA only), #2116 (VirtualFree guard, large and untested on
