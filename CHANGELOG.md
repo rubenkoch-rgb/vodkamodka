@@ -11,6 +11,9 @@ streaming pacing, RT generation lifetime). The AMD layer of 0.7.1-amd.2 below is
 - `LARP_ANISOTROPY` also applies on VODKA's promoted root signatures.
 - DirectStorage keeps vodka-rdna's adaptive staging floor and the transient-read retries next to
   VODKA 0.7.3's burst workers.
+- Open VODKA pull requests merged ahead of upstream: #1881 (hair and beards no longer flash grey
+  for a frame, most often at 30 fps), #1828 (ordinary draws skip the rectangle pipeline lookup),
+  #1920 (quad history lookups without temporary strings).
 
 ## 0.7.1-amd.2 (vodkamodka) - VODKA 0.7.1 + vodka-rdna 1.4.1-pre.2 (14.12.2026)
 
