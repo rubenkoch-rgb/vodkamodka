@@ -1,5 +1,58 @@
 # Changelog
 
+## 0.7.3-amd.1 (vodkamodka) - VODKA 0.7.3 + vodka-rdna 1.4.1-pre.2 (14.12.2026)
+
+Rebuilt on [VODKA v0.7.3](https://github.com/skuza-oss/vodka/releases/tag/v0.7.3) (promoted
+root bindings, shared constant buffers, early-depth recovery, faster BCPack, CPU scheduling and
+streaming pacing, RT generation lifetime). The AMD layer of 0.7.1-amd.2 below is kept, with:
+- `CLASS_CONE_MUL` (new in 0.7.2) stays off on Radeon as in VODKA; NaN/Inf-safe `FAST_FP` stays on.
+- Ray tracing follows VODKA 0.7.2+, which took over vodka-rdna 1.4.1's RT lifetime and UAV
+  barrier work (VODKA reviewed vodka-rdna through `20b03d55`).
+- `LARP_ANISOTROPY` also applies on VODKA's promoted root signatures.
+- DirectStorage keeps vodka-rdna's adaptive staging floor and the transient-read retries next to
+  VODKA 0.7.3's burst workers.
+
+## 0.7.1-amd.2 (vodkamodka) - VODKA 0.7.1 + vodka-rdna 1.4.1-pre.2 (14.12.2026)
+
+Rebuilt on the official [VODKA v0.7.1](https://github.com/skuza-oss/vodka) release (particle fix,
+shader preparation, streaming and stability fixes, water reflections, and the Radeon fixes VODKA
+took over from vodka-rdna). vodkamodka's earlier pre-release merge of vodka's "next" branch is
+replaced by the reviewed release. On top, only what 0.7.1 does not have:
+
+Radeon defaults (RX 6000/7000):
+- NaN/Inf-safe fast float math (`0x19`, no `FAST_MUL_LEGACY`) instead of 0.7.1's fully
+  conservative Radeon mask: keeps the 8-15 % shader speed without black shadow patches
+  (vodka-rdna 1.4.0). `LARP_AMD_FAST_FP=1` full fast math, `=0` 0.7.1's conservative mask.
+  RX 9000 keeps full fast math.
+- The five device-removing pixel programs keep their kills by default on AMD (0.7.1: opt-in
+  `LARP_KILLS_GO_ON=rdna-exclusions`); widened joins stay per lane on AMD (larp-amd #419).
+- Even frame starts (`LARP_EVEN_PACING=0` off), three swap chain buffers (`LARP_SWAP_BUFFERS`),
+  RT warm-up hold on AMD (`LARP_RT_HOLD_FRAMES`), shadow draws wait for their pipeline
+  (`LARP_SHADOW_WAIT`), DirectStorage retries on transient Windows read errors.
+
+FSR frame generation (AMD proxy swap chain): HUD-less capture without UI ghosting, cadence guard,
+HDR10 path, AMD Anti-Lag 2 (F10 Picture), and from vodka-rdna 1.4.1-pre.2 a 4-frame HUD-less ring
+so frame N+1 never overwrites frame N's copy while the proxy still interpolates.
+FSR upscaler: aliased inputs resolved before their state transitions; `LARP_FSR_VERSION` pins a
+provider (vodka-rdna 1.4.1-pre.2).
+
+Ray tracing (vodka-rdna 1.4.1-pre.1): in-place top-level swaps wait for the rebuilding list,
+replaced or evicted structures stay held by the command list (`0x887A0006` page faults), a global
+UAV barrier after builds on the title's scratch.
+
+Streaming/CPU (vodka-rdna #79, #80): GPU_UPLOAD direct fed heap, opt-in task-graph join wake-up
+(`LARP_JOIN_WAKE`), adaptive DirectStorage staging, at most 8 decompression workers on 12+ threads,
+sharded texture-event pool.
+
+Picture: opt-in anisotropic filtering for surface textures (`LARP_ANISOTROPY=2/4/8/16`, also static
+samplers; DirectX 12 ignores the driver's setting) and the secondary LOD bias of console samplers.
+
+Build: `target-cpu=znver4`, one codegen unit.
+
+Not taken: vodka-rdna's 8-10 GB VRAM paging, launcher presets/mods/diagnostic UI (VILauncher builds
+the runtime only), RDNA 2-only fixes, DCC/HTILE opt-in; vodka-rdna's spin-wait polling (off by
+default there) and its low-4 GiB guard (0.7.1 has its own reserve).
+
 ## 0.7.3 - Zero-rebuild RTX 40 tile fix, all-RTX DLSS 5, streaming & CPU pacing, unified Linux launcher
 
 **Upgrading from v0.7.2?** Keep your existing shader cache — v0.7.3 preserves all v0.7.2 CPU shader translations and cached pipelines with **zero full shader rebuild** (only the two guarded NVIDIA sun-tile compute pipelines compile once in milliseconds and stay cached).
