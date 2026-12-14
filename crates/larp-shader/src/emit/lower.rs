@@ -12903,14 +12903,14 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let (in_heap, _, offset) = self.in_heap(index);
-        if self.packed_shifts && self.through_tables(src, true) {
-            // Non-heap table words pack `(shift >> 2)` in bits 28..29 (`shift` in {0, 4, 8, 12}).
-            let s26 = self.s.m.i32(super::shader::SHIFT_PACK_SHIFT - 2);
-            let m12 = self.s.m.i32(12);
-            let shifted = self.s.m.bin(c, Bin::LShr, index, s26);
-            let packed = self.s.m.bin(c, Bin::And, shifted, m12);
-            return self.s.m.select(c, in_heap, offset, packed);
-        }
+        // The shift is always read from the slot's `t253` dword, never from
+        // the bits 28..29 the layer packs into a table word: those hold the
+        // slot's shift as it was when the word was built, while the heap slot
+        // and its `t253` dword are rewritten in place when the slot takes
+        // another view, so a word built before that and read after it gives
+        // the old shift and raw reads land 4 to 12 bytes off (small black
+        // blocks flickering in fog on AMD). From larpcity/larp 3bc997b1
+        // (#6328, #6436).
         let clean = if self.packed_shifts {
             let mask = self.s.m.i32(super::shader::TABLE_SLOT_MASK);
             self.s.m.bin(c, Bin::And, index, mask)
