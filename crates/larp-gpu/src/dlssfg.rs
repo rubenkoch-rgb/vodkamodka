@@ -1892,6 +1892,16 @@ pub(crate) fn present(
     {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
+            // vodkamodka: where the title's interface is at this present, at info
+            // (a release build logs nothing below it): as planes over the
+            // picture (never generated) or drawn into the picture.
+            tracing::info!(
+                picture = format_args!("{}x{} format {}", size[0], size[1], format.0),
+                window = format_args!("{}x{}", window[0], window[1]),
+                planes_over = over.len(),
+                "frame generation: the first frame with inputs (planes over the picture carry the interface \
+                 past the generation; with none, it needs the colour without the interface)"
+            );
             tracing::debug!(
                 camera = ?inputs.camera,
                 render = format_args!("{}x{}", inputs.render[0], inputs.render[1]),

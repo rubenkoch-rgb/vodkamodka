@@ -119,6 +119,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     let Some(texture) = crate::resource::host_resource(target) else { return };
     let shown = texture.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown) {
+        elsewhere(texture, pipeline, triangle);
         return;
     }
     let composite =
@@ -197,6 +198,42 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
              interface composite (first time)"
         );
     }
+}
+
+/// vodkamodka diagnostics: a one-triangle draw with no depth into a texture
+/// the title does not present, named once per pipeline (at most 32) with
+/// the target's size and format and whether the pipeline has the interface
+/// composite's shaders. Where no colour without the interface is copied
+/// (the composite is not the last draw into the presented texture: HDR10,
+/// the ultrawide patches), these lines say which draw puts the interface
+/// over the frame, and into what.
+fn elsewhere(texture: &ID3D12Resource, pipeline: &HostPipeline, triangle: bool) {
+    let has = |hash: &str| pipeline.stages.iter().any(|s| s.shader.hash == hash);
+    let composite = [has(INTERFACE_COMPOSITE[0]), has(INTERFACE_COMPOSITE[1])];
+    if !triangle && composite == [false, false] {
+        return;
+    }
+    static SEEN: Mutex<Vec<(usize, u64, u32, i32)>> = Mutex::new(Vec::new());
+    // SAFETY: a live texture.
+    let desc = unsafe { texture.GetDesc() };
+    let key = (std::ptr::from_ref(pipeline) as usize, desc.Width, desc.Height, desc.Format.0);
+    let mut seen = lock(&SEEN);
+    if seen.contains(&key) || seen.len() >= 32 {
+        return;
+    }
+    seen.push(key);
+    drop(seen);
+    let hashes: Vec<&str> = pipeline.stages.iter().map(|s| s.shader.hash.as_str()).collect();
+    tracing::info!(
+        width = desc.Width,
+        height = desc.Height,
+        format = desc.Format.0,
+        triangle,
+        interface_composite_shaders = ?composite,
+        hashes = ?hashes,
+        state = %pipeline.state,
+        "frame generation: a one-triangle or interface-composite draw into a texture the title does not present"
+    );
 }
 
 /// One of the four textures the colour without the interface is copied to
