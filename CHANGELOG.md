@@ -4,7 +4,7 @@
 
 On top of 0.7.3-amd.1, open VODKA pull requests that touch Radeon RX 7000 picture faults or crashes:
 - #1928: the tinted car glass and sunroofs (`c5d4ff74b695d1f2`) leave at the kill on AMD instead of
-  showing flickering dark 2x2 quads (VODKA #1926, also #1938 "black car windows"). vodkamodka keeps
+  showing flickering dark 2x2 quads (VODKA #1926, RX 9070 XT tested in play). vodkamodka keeps
   its five RDNA exclusions next to it; unset and `rdna-exclusions` key the translation cache as
   `rdna-exclusions+glass`, `LARP_KILLS_GO_ON=all` restores the old translation.
 - #2209: shoreline float textures that partly overlap stay separate when they carry extra resource
