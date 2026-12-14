@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.7.3-amd.2 (vodkamodka) - picture and stability fixes from open VODKA PRs (14.12.2026)
+
+On top of 0.7.3-amd.1, open VODKA pull requests that touch Radeon RX 7000 picture faults or crashes:
+- #1928: the tinted car glass and sunroofs (`c5d4ff74b695d1f2`) leave at the kill on AMD instead of
+  showing flickering dark 2x2 quads (VODKA #1926, also #1938 "black car windows"). vodkamodka keeps
+  its five RDNA exclusions next to it; unset and `rdna-exclusions` key the translation cache as
+  `rdna-exclusions+glass`, `LARP_KILLS_GO_ON=all` restores the old translation.
+- #2209: shoreline float textures that partly overlap stay separate when they carry extra resource
+  flags (AMD uses the placed-heap path; VODKA #2203/#2206 black or transparent sand at the water on
+  RX 7800 XT). Can use a little more VRAM.
+- #1975 (from LarpCity 00779b82): wave32 pixel and vertex programs keep lane ids 0-31 on 64-lane
+  host waves (Radeon), fixing a repeated lane id in a glass shader.
+- #2178: a broken lane table fails that one translation instead of aborting the process
+  (`0xC0000409`, VODKA #2067).
+- #2192, #2169: no FSR context creation, dispatch or FidelityFX version discovery on a removed
+  device, so a driver reset ends with a clean error instead of a second fault.
+
+Checked and already in 0.7.3: #2060 (ray query fields read only after a hit). Not taken: #2259
+(shadow reconstruction, tested on NVIDIA only), #2116 (VirtualFree guard, large and untested on
+0.7.3), #2198 (opt-in variant of #1928).
+
 ## 0.7.3-amd.1 (vodkamodka) - VODKA 0.7.3 + vodka-rdna 1.4.1-pre.2 (14.12.2026)
 
 Rebuilt on [VODKA v0.7.3](https://github.com/skuza-oss/vodka/releases/tag/v0.7.3) (promoted
