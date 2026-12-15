@@ -44,6 +44,22 @@ static MAIN_TID: AtomicU32 = AtomicU32::new(0);
 
 static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// The `after_stub` the join returns through while frame marks are taken
+/// (`LARP_FRAME_MARKS`, larp-gpu `framemarks`), and the real returns.
+static JOIN_AFTER: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static JOIN_RETS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+unsafe extern "C" fn join_returned(_rax: u64, slot: *mut u64) {
+    let Some(ret) = JOIN_RETS.with(|r| r.borrow_mut().pop()) else {
+        crate::abort_lost_return("join_returned");
+    };
+    // SAFETY: `after_stub`'s return slot.
+    unsafe { *slot = ret };
+    larp_gpu::framemarks::end(larp_gpu::framemarks::JOIN);
+}
+
 fn mode() -> Mode {
     match MODE.load(Relaxed) {
         1 => Mode::Report,
@@ -73,14 +89,28 @@ fn pool(i: usize) -> Option<(u32, u32, u32)> {
         let index = ((p + 0x10) as *const u32).read_volatile();
         let n = ((p + 0x14) as *const u32).read_volatile();
         let levels = ((p + 0x18) as *const i32).read_volatile();
-        if workers == 0 || queues == 0 || index as usize != i || !(1..=64).contains(&n) || !(0..16).contains(&levels) {
+        if workers == 0
+            || queues == 0
+            || index as usize != i
+            || !(1..=64).contains(&n)
+            || !(0..16).contains(&levels)
+        {
             return None;
         }
-        let busy = (0..n as usize).map(|k| ((workers + k * 0x40 + 0x10) as *const u32).read_volatile().min(1)).sum();
+        let busy = (0..n as usize)
+            .map(|k| {
+                ((workers + k * 0x40 + 0x10) as *const u32)
+                    .read_volatile()
+                    .min(1)
+            })
+            .sum();
         let queued = (0..=levels as usize)
             .map(|l| {
                 let q = queues + l * 0x6008;
-                let (push, pop) = ((q as *const u32).read_volatile(), ((q + 4) as *const u32).read_volatile());
+                let (push, pop) = (
+                    (q as *const u32).read_volatile(),
+                    ((q + 4) as *const u32).read_volatile(),
+                );
                 push.wrapping_sub(pop)
             })
             .filter(|&d| d <= 2048)
@@ -106,6 +136,17 @@ unsafe extern "C" fn entered(regs: *mut Regs) {
     } else if main != tid {
         return;
     }
+    let after = JOIN_AFTER.load(Relaxed);
+    if after != 0 && larp_gpu::framemarks::recording() {
+        // SAFETY: `callhook`'s saved registers and return slot.
+        let regs = unsafe { &mut *regs };
+        JOIN_RETS.with(|r| r.borrow_mut().push(regs.ret));
+        regs.ret = after as u64;
+        larp_gpu::framemarks::begin(larp_gpu::framemarks::JOIN);
+    }
+    if mode() == Mode::Off {
+        return;
+    }
     // SAFETY: the graph the title is about to read +0x48 of; +0xb0 is in the same object.
     let (count, nodes) = unsafe {
         (
@@ -120,18 +161,25 @@ unsafe extern "C" fn entered(regs: *mut Regs) {
     let m = mode();
     let mut helped = false;
     for i in 0..2 {
-        let Some((n, busy, queued)) = pool(i) else { continue };
+        let Some((n, busy, queued)) = pool(i) else {
+            continue;
+        };
         if queued > 0 && busy < n {
             helped = true;
         }
-        let ask = if m == Mode::All { n } else { (busy + queued).min(n) };
+        let ask = if m == Mode::All {
+            n
+        } else {
+            (busy + queued).min(n)
+        };
         if matches!(m, Mode::Queued | Mode::All) && ask > busy {
             COUNTS[2].fetch_add(1, Relaxed);
             COUNTS[3].fetch_add(u64::from(ask - busy), Relaxed);
             type Wake = unsafe extern "C" fn(u64, u32);
             // SAFETY: the wake loop compared whole at install; the pool was just read as made.
             unsafe {
-                let wake: Wake = std::mem::transmute::<usize, Wake>(BASE.load(Relaxed) + WAKE_WORKERS);
+                let wake: Wake =
+                    std::mem::transmute::<usize, Wake>(BASE.load(Relaxed) + WAKE_WORKERS);
                 wake((BASE.load(Relaxed) + POOLS + i * POOL_STRIDE) as u64, ask);
             }
         }
@@ -148,15 +196,19 @@ unsafe extern "C" fn entered(regs: *mut Regs) {
 /// `base` is the mapped title image and no title code runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize) {
     let raw = std::env::var("LARP_JOIN_WAKE").ok();
+    let marks = std::env::var_os("LARP_FRAME_MARKS").is_some_and(|v| !v.is_empty());
     let m = match parse_mode(raw.as_deref()) {
-        Ok(Mode::Off) => return,
+        Ok(Mode::Off) if !marks => return,
         Ok(m) => m,
         Err(other) => {
-            tracing::warn!("join wake (LARP_JOIN_WAKE={other}): not 0, report, 1 or all; nothing placed");
+            tracing::warn!(
+                "join wake (LARP_JOIN_WAKE={other}): not 0, report, 1 or all; nothing placed"
+            );
             return;
         }
     };
-    let refused = |why: String| tracing::warn!("join wake (LARP_JOIN_WAKE): refused: {why}; nothing placed");
+    let refused =
+        |why: String| tracing::warn!("join wake (LARP_JOIN_WAKE): refused: {why}; nothing placed");
     if !blake3_hex.eq_ignore_ascii_case(KNOWN_BLAKE3) {
         return refused(format!("the image {blake3_hex} is not the known build"));
     }
@@ -169,15 +221,31 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
         // SAFETY: inside the mapped image (the caller's promise).
         let found = unsafe { std::slice::from_raw_parts((base + off) as *const u8, want.len()) };
         if found != want {
-            return refused(format!("{what} at title+{off:#x} is not the known prologue"));
+            return refused(format!(
+                "{what} at title+{off:#x} is not the known prologue"
+            ));
         }
     }
     BASE.store(base, Relaxed);
+    if marks {
+        match callhook::after_stub(join_returned) {
+            Ok(stub) => JOIN_AFTER.store(stub, Relaxed),
+            Err(e) => tracing::warn!("join wake: the join's return not marked ({e})"),
+        }
+    }
     // SAFETY: `WAIT_RESET` is a function entry (`rsp ≡ 8 mod 16`); hook_entry verifies prologue bytes.
-    if let Err(e) = unsafe { callhook::hook_entry(base + WAIT_RESET, &WAIT_RESET_PROLOGUE, entered) } {
+    if let Err(e) =
+        unsafe { callhook::hook_entry(base + WAIT_RESET, &WAIT_RESET_PROLOGUE, entered) }
+    {
         return refused(format!("the join's entry not hooked ({e})"));
     }
     MODE.store(m as u32, Relaxed);
+    if m == Mode::Off {
+        tracing::info!(
+            "join wake: the title's task-graph join is hooked for frame marks only (LARP_FRAME_MARKS)"
+        );
+        return;
+    }
     tracing::info!(
         mode = match m {
             Mode::Report => "report",
