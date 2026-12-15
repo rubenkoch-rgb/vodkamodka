@@ -947,6 +947,8 @@ pub unsafe fn applying(block: *mut u8) {
     // when no launcher settings override is active.
     // SAFETY: block is BLOCK_SIZE bytes and contains this field at +0x230.
     let strength = unsafe { block.add(0x230).cast::<u32>().read_unaligned() };
+    // SAFETY: as above, the whole block is readable.
+    unsafe { dump_block(block) };
     crate::modules::gameinput::set_feedback_strength(strength);
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
@@ -1008,6 +1010,38 @@ pub unsafe fn applying(block: *mut u8) {
                 format!("ours put in: {}", ours.join(", "))
             }
         );
+    }
+}
+
+/// `LARP_SETTINGS_DUMP=<file>`: the block the title makes current at its first apply,
+/// before ours go in, as hex lines of 16 bytes (`+offset: bytes`) into that file. Once a run.
+///
+/// # Safety
+/// `block` must be a readable settings block of [`BLOCK_SIZE`] bytes.
+unsafe fn dump_block(block: *const u8) {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(path) = std::env::var_os("LARP_SETTINGS_DUMP").filter(|p| !p.is_empty()) else {
+        return;
+    };
+    if DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: the caller's block, BLOCK_SIZE bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(block, BLOCK_SIZE) };
+    let mut text = String::new();
+    for (i, line) in bytes.chunks(16).enumerate() {
+        text.push_str(&format!("+{:04x}:", i * 16));
+        for b in line {
+            text.push_str(&format!(" {b:02x}"));
+        }
+        text.push('\n');
+    }
+    match std::fs::write(&path, text) {
+        Ok(()) => tracing::info!(
+            file = %std::path::Path::new(&path).display(),
+            "settings block dumped (LARP_SETTINGS_DUMP)"
+        ),
+        Err(e) => tracing::warn!("LARP_SETTINGS_DUMP: {e}"),
     }
 }
 
