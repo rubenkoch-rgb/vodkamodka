@@ -997,7 +997,8 @@ pub unsafe fn applying(block: *mut u8) {
         }
     }
     // SAFETY: the caller's block, writable.
-    if let Some(v) = unsafe { sync_desired_fps(block, &s.opts) }
+    if sync_desired_fps_on(std::env::var("LARP_SYNC_DESIRED_FPS").ok().as_deref())
+        && let Some(v) = unsafe { sync_desired_fps(block, &s.opts) }
         && first
     {
         ours.push(format!("desired_fps {v} (follows frame_rate)"));
@@ -1062,6 +1063,16 @@ unsafe fn dump_block(block: *const u8) {
     }
 }
 
+/// Whether `LARP_SYNC_DESIRED_FPS` asks for [`sync_desired_fps`]. Off unless
+/// set to an on word: the `desiredFPS` offset is not confirmed in game yet,
+/// so writing it stays opt-in until it is (#1800).
+fn sync_desired_fps_on(v: Option<&str>) -> bool {
+    matches!(
+        v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
 /// The title saves `desiredFPS` (settings.xml) beside the frame-rate cap and
 /// steps its game clock from it, so a cap of ours over a saved desiredFPS
 /// of another rate runs the world at the wrong speed (#1800: a cap of 60
@@ -1071,9 +1082,6 @@ unsafe fn dump_block(block: *const u8) {
 /// # Safety
 /// `block` must be a writable settings block of [`BLOCK_SIZE`] bytes.
 unsafe fn sync_desired_fps(block: *mut u8, opts: &[Opt]) -> Option<u32> {
-    if std::env::var("LARP_SYNC_DESIRED_FPS").as_deref() == Ok("0") {
-        return None;
-    }
     let cap = opts.iter().find(|o| o.def.key == "frame_rate")?.written()?;
     let desired = opts.iter().find(|o| o.def.key == "desired_fps")?;
     if cap <= 0.0 || desired.written().is_some() {
@@ -1378,6 +1386,16 @@ fn thread() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desired_fps_sync_is_opt_in() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("no")] {
+            assert!(!sync_desired_fps_on(off), "{off:?}");
+        }
+        for on in ["1", "on", "true", "yes", " ON "] {
+            assert!(sync_desired_fps_on(Some(on)), "{on:?}");
+        }
+    }
 
     #[test]
     fn desired_fps_follows_our_frame_rate_cap() {
