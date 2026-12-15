@@ -724,10 +724,20 @@ impl Pairing<'_> {
             let cx = copy[&x];
             for i in self.m.blocks[cx].phis.iter().chain(&self.m.blocks[cx].body).copied().collect::<Vec<_>>() {
                 let mut op = self.m.insts[i as usize].op.clone();
-                map_operands(&mut op, |v| *v = second(self, *v));
-                if let Op::Phi(inc) = &mut op {
-                    for e in inc.iter_mut() {
-                        e.1 = if e.1 == h { first_join } else { to_copy(e.1) };
+                // A dword of a 64-lane ballot read inside the region: dword 0 is the first
+                // lanes' ballot, dword 1 the second lanes' (as [`Self::inst`] takes it).
+                // Ported from `larpcity/larp#5604` (GPL-3.0-or-later).
+                if let Op::Extract(V::Inst(agg), k) = op
+                    && let Some(&halves) = self.ballots.get(&agg)
+                    && let Some(&half) = halves.get(k as usize)
+                {
+                    op = Op::Extract(half, 0);
+                } else {
+                    map_operands(&mut op, |v| *v = second(self, *v));
+                    if let Op::Phi(inc) = &mut op {
+                        for e in inc.iter_mut() {
+                            e.1 = if e.1 == h { first_join } else { to_copy(e.1) };
+                        }
                     }
                 }
                 self.m.insts[i as usize].op = op;
@@ -744,7 +754,15 @@ impl Pairing<'_> {
             let body: Vec<u32> = self.m.blocks[x].body.iter().copied().filter(|&i| !own(self.m, i)).collect();
             for &i in self.m.blocks[x].phis.iter().chain(&body) {
                 let mut op = self.m.insts[i as usize].op.clone();
-                map_operands(&mut op, |v| *v = self.at(*v, 0));
+                // (a ballot dword: as in the second lane's copy above)
+                if let Op::Extract(V::Inst(agg), k) = op
+                    && let Some(&halves) = self.ballots.get(&agg)
+                    && let Some(&half) = halves.get(k as usize)
+                {
+                    op = Op::Extract(half, 0);
+                } else {
+                    map_operands(&mut op, |v| *v = self.at(*v, 0));
+                }
                 self.m.insts[i as usize].op = op;
             }
             self.m.blocks[x].body = body;
@@ -866,12 +884,16 @@ impl Pairing<'_> {
                     return Ok(());
                 }
                 let (i1t, i32t) = (self.m.int(1), self.m.int(32));
-                let (k31, k32) = (self.m.i32(31), self.m.i32(32));
+                let (k0, k31, k32) = (self.m.i32(0), self.m.i32(31), self.m.i32(32));
                 let mut read = |p: &mut Self, lane: V| {
                     let within = p.m.make(out, i32t, Op::Bin(Bin::And, lane, k31));
                     let a = p.m.make(out, ty, Op::Call(f, vec![args[0], xa, within]));
                     let b = p.m.make(out, ty, Op::Call(f, vec![args[0], xb, within]));
-                    let low = p.m.make(out, i1t, Op::Cmp(pred::IULT, lane, k32));
+                    // The console's v_readlane_b32 takes the lane number's low 6 bits, so bit 5
+                    // picks the half (lane 70 is lane 6, of the first half, not the second).
+                    // Ported from `larpcity/larp#5604` (GPL-3.0-or-later).
+                    let hi = p.m.make(out, i32t, Op::Bin(Bin::And, lane, k32));
+                    let low = p.m.make(out, i1t, Op::Cmp(pred::EQ, hi, k0));
                     p.m.make(out, ty, Op::Select(low, a, b))
                 };
                 let (la, lb) = (self.at(lane, 0), self.at(lane, 1));
@@ -1191,5 +1213,77 @@ mod tests {
             m.global("more", arr, GROUP_SPACE);
         });
         assert_eq!(other_only, Err(MEMORY), "other group memory");
+    }
+
+    /// A per-lane region that reads dword 1 of a 64-lane ballot reads dword 0 of the second
+    /// lanes' ballot in both its copies, and a lane read picks its half by bit 5 of the lane.
+    /// Ported from `larpcity/larp#5604` (GPL-3.0-or-later).
+    #[test]
+    fn region_rewrites_ballot_dword1_extract_and_read_at_masks_lane_bit5() {
+        let mut m = Module::default();
+        let i1t = m.int(1);
+        let i32t = m.int(32);
+        let u4t = m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let f_lane = m.dx_func("waveGetLaneIndex", Attr::ReadNone, i32t, &[]);
+        let f_ballot = m.dx_func("waveActiveBallot", Attr::NoUnwind, u4t, &[i1t]);
+        let f_read_at = m.dx_func("waveReadLaneAt.i32", Attr::NoUnwind, i32t, &[i32t, i32t]);
+
+        let entry = m.new_block();
+        let then_b = m.new_block();
+        let join_b = m.new_block();
+
+        let k_lane = m.i32(WAVE_LANE_INDEX as u32);
+        let k_ballot = m.i32(WAVE_BALLOT as u32);
+        let k_read = m.i32(WAVE_READ_AT as u32);
+        let k0 = m.i32(0);
+        let k32 = m.i32(32);
+        let k64 = m.i32(64);
+
+        let lane = m.call(entry, V::Func(f_lane), vec![k_lane]);
+        let is_hi = m.cmp(entry, pred::IUGE, lane, k32);
+        let ballot = m.call(entry, V::Func(f_ballot), vec![k_ballot, is_hi]);
+        let wrapped_lane = m.bin(entry, Bin::Add, lane, k64);
+        let _read = m.call(entry, V::Func(f_read_at), vec![k_read, lane, wrapped_lane]);
+        let cond = m.cmp(entry, pred::IULT, lane, k32);
+        m.terminate(entry, Term::CondBr(cond, then_b, join_b));
+
+        // Inside the per-lane region: dword 1 of the 64-lane ballot.
+        let hi_word = m.extract(then_b, ballot, 1);
+        m.terminate(then_b, Term::Br(join_b));
+
+        let phi = m.phi(join_b, i32t);
+        m.set_phi(phi, vec![(k0, entry), (hi_word, then_b)]);
+        m.terminate(join_b, Term::Ret);
+
+        m.pair_lanes(None).expect("pair_lanes must succeed");
+
+        let ballots: Vec<u32> = (0..m.insts.len() as u32)
+            .filter(|&i| m.dx_code(i) == Some(WAVE_BALLOT))
+            .collect();
+        assert_eq!(ballots.len(), 2, "expected two 32-lane ballots");
+        let second_ballot = ballots[1];
+        let mut second_extracts = 0usize;
+        for inst in &m.insts {
+            if let Op::Extract(V::Inst(agg), idx) = inst.op
+                && ballots.contains(&agg)
+            {
+                assert_eq!(idx, 0, "paired ballot extract must never remain at dword 1");
+                if agg == second_ballot {
+                    second_extracts += 1;
+                }
+            }
+        }
+        assert_eq!(
+            second_extracts, 2,
+            "both lane copies of the conditional region must extract dword 0 of the second ballot"
+        );
+
+        // WAVE_READ_AT picks the half by `(lane & 32) == 0`, never by `lane < 32`.
+        let saw_eq_zero = m.insts.iter().any(|inst| {
+            matches!(inst.op, Op::Cmp(pred::EQ, V::Inst(lhs), rhs)
+                if m.int_value(rhs) == Some(0)
+                    && matches!(m.insts[lhs as usize].op, Op::Bin(Bin::And, _, m32) if m.int_value(m32) == Some(32)))
+        });
+        assert!(saw_eq_zero, "WAVE_READ_AT must select half via (lane & 32) == 0");
     }
 }
