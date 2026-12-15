@@ -47,9 +47,23 @@ Also in:
   pipeline keys stored inline (#2779). No frame rate change measured (40.6 against 41.1 fps, same
   night scene).
 - `LARP_FRAME_MARKS`: a per-frame timestamp ring for diagnostics, off by default.
+- `LARP_GAME_CLOCK=HH:MM[,freeze]` sets the title's time of day after the save has loaded (written
+  on the title's weather thread, build 1.0.2.1 only). Set to `12:00` in the launcher environment
+  on this PC.
+- VODKA #2460: the Full local shadow tile (`07c93bfb77fecebb`) reduces both Wave32 halves before
+  it classifies the tile, so a tile no longer goes black from one half. The shader is fixed at
+  Wave32 and so applies on the RX 7900 XTX.
+- VODKA #2438: `LARP_LEAN_SHADERS=<hashes>` runs listed shaders with unpromoted bindings without a
+  pipeline rebuild (a tool to bisect promoted-binding artifacts). The sun-tile guard still wins
+  on every vendor.
+- HDR paper white for UI planes and overlays is back (`hdr_paper_white`; lost in the 0.7.1-amd.2
+  merge, the HUD sat at a fixed 150 nits).
+- `LARP_PARK_CLOSE=0` closes title lists on their workers (for A/B), and `LARP_D3D12_DRED` no
+  longer changes the pipeline identity.
 
 The last four are covered by the test suites and by the full translate and pipeline sweep (25,758
-pipelines before and after, same failure list); and by two short runs in play (start, load, camera pan, clean exit, no new warnings).
+pipelines before and after, same failure list); and by two short runs in play (start, load, camera pan, clean exit, no new warnings). A third run at a fixed
+12:00 showed no black ground patches or square shadow blocks at the house and the shore.
 
 Known and open on this card: black stepped ground tiles at sandy shores (VODKA #2206), doubled
 contours around the driven car with FSR frame generation from 30 fps, brightness pumping, stair-stepped
