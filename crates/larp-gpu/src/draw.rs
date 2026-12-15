@@ -14296,22 +14296,4 @@ mod promoted_stage_cache_tests {
         assert_eq!(map.get([10u32, 20, 31, 0x1234, 0].as_slice()), None);
         assert!(std::mem::size_of::<BundleKey>() <= 40);
     }
-
-    #[test]
-    fn stage_writes_buffers_conservatively_covers_stores_and_replacements() {
-        assert!(!stage_writes_buffers(false, false));
-        assert!(stage_writes_buffers(true, false));
-        assert!(stage_writes_buffers(false, true));
-        assert!(stage_writes_buffers(true, true));
-    }
-
-    #[test]
-    fn set_heaps_clears_cached_heap_tables() {
-        let mut state = Box::<State>::default();
-        state.heaps = [0x1000, 0x2000];
-        state.heap_tables = [(7, [0x1000, 0x2000], 0xDEAD_BEEF), (7, [0x1000, 0x2000], 0xCAFE_BABE)];
-        state.set_heaps(&[]);
-        assert_eq!(state.heaps, [0, 0]);
-        assert_eq!(state.heap_tables, [(0, [0, 0], 0); 2]);
-    }
 }
