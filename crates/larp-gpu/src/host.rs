@@ -17871,7 +17871,8 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
                         MONITOR_DEFAULTTONEAREST, MonitorFromWindow,
                     };
                     if !IsIconic(window).as_bool()
-                        && MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST).0 as isize != monitor
+                        && (MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST).0 as isize != monitor
+                            || (letterboxed && lost_letterbox(window)))
                     {
                         post_refit(window);
                     }
@@ -17968,6 +17969,41 @@ fn hide_backdrop() {
 }
 
 /// Asks the shown window's thread to fit the borderless window again.
+/// Size-driven refits so far: the title's procedure may size its window to
+/// the whole monitor after we letterboxed it (seen on a 32:9 monitor with a
+/// 21:9 picture, which then shows stretched). Capped so a title that keeps
+/// answering our size with its own cannot make the two loop.
+static SIZE_REFITS: AtomicU32 = AtomicU32::new(0);
+const MAX_SIZE_REFITS: u32 = 16;
+
+/// Whether the letterboxed `hwnd` no longer has the swap chain's aspect
+/// (something else sized it), and a refit is still allowed for that.
+fn lost_letterbox(hwnd: HWND) -> bool {
+    let packed = SWAPCHAIN_SIZE.load(Ordering::Acquire);
+    let (sw, sh) = (i64::from((packed >> 32) as u32), i64::from(packed as u32));
+    let mut rect = windows::Win32::Foundation::RECT::default();
+    // SAFETY: a plain query of the shown window.
+    if sw == 0 || sh == 0 || unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+        return false;
+    }
+    let (w, h) = (i64::from(rect.right - rect.left), i64::from(rect.bottom - rect.top));
+    if w <= 0 || h <= 0 || !aspect_off(w, h, sw, sh) {
+        return false;
+    }
+    let n = SIZE_REFITS.fetch_add(1, Ordering::Relaxed);
+    if n < MAX_SIZE_REFITS {
+        tracing::info!(width = w, height = h, "display mode: the window lost its letterbox; fitting it again");
+        true
+    } else {
+        false
+    }
+}
+
+/// More than two pixels off the `sw`:`sh` aspect, at the window's height.
+fn aspect_off(w: i64, h: i64, sw: i64, sh: i64) -> bool {
+    (w * sh - h * sw).abs() > 2 * sh
+}
+
 fn post_refit(hwnd: HWND) {
     // SAFETY: posts to our presentation window; handled on its own thread (`alt_enter`).
     let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_BORDERLESS, WPARAM(REFIT), LPARAM(0)) };
@@ -19380,6 +19416,16 @@ mod borderless_tests {
             assert_eq!(exclusive_after_event(&pending, || state), state == Some(true));
             assert!(!pending.load(Ordering::Relaxed));
         }
+    }
+
+    #[test]
+    fn a_window_stretched_over_the_monitor_has_lost_its_letterbox() {
+        // 21:9 picture on a 32:9 monitor: fitted, then sized to the monitor.
+        assert!(!aspect_off(3440, 1440, 3440, 1440));
+        assert!(aspect_off(5120, 1440, 3440, 1440));
+        // A pixel of rounding is not a lost letterbox.
+        assert!(!aspect_off(3441, 1440, 3440, 1440));
+        assert!(!aspect_off(2560, 1440, 3840, 2160));
     }
 
     #[test]
