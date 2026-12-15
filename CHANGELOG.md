@@ -22,6 +22,10 @@ Also in:
   with unpromoted bindings on every vendor. It does not cure the black stepped ground at the shore
   on this card (checked in play); kept because it is harmless here.
 - VODKA #2585: dark strips on water in the tiled local-light pass.
+- VODKA #2671 (port of larpcity/larp#6825): `LARP_WATER_DISTURBER_ORDER=0|1|probe` keeps the
+  render-side water disturbers in step with their rotation. Off by default in code; set to `1` in
+  the launcher environment on this PC. In `probe` mode 9 % of the generations were out of order on
+  this card; with `1` every fault counter stays at 0. Frame rate unchanged (46.7 / 47.6 fps).
 
 Known and open on this card: black stepped ground tiles at sandy shores (VODKA #2206), doubled
 contours around the driven car with FSR frame generation from 30 fps, brightness pumping, stair-stepped
