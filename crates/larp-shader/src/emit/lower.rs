@@ -136,6 +136,16 @@ mod ping_pong_exchange_tests {
             assert!(f(Some(on)), "{on}");
         }
     }
+
+    /// Locks the shipped default itself, not only the parser: with the variable unset the
+    /// translator must not emit ping-pong exchanges.
+    #[test]
+    fn translator_default_is_off_when_unset() {
+        if std::env::var_os("LARP_PINGPONG_EXCHANGE").is_some() {
+            return;
+        }
+        assert!(!super::Lower::ping_pong_exchange_enabled());
+    }
 }
 
 #[cfg(test)]
