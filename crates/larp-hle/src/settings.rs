@@ -996,6 +996,12 @@ pub unsafe fn applying(block: *mut u8) {
             }
         }
     }
+    // SAFETY: the caller's block, writable.
+    if let Some(v) = unsafe { sync_desired_fps(block, &s.opts) }
+        && first
+    {
+        ours.push(format!("desired_fps {v} (follows frame_rate)"));
+    }
     if let Some(scale) = draw_scale {
         // SAFETY: `block` is writable (`BLOCK_SIZE` bytes) per caller contract.
         unsafe { apply_draw_scale(block, &s.opts, Some(scale)) };
@@ -1054,6 +1060,32 @@ unsafe fn dump_block(block: *const u8) {
         ),
         Err(e) => tracing::warn!("LARP_SETTINGS_DUMP: {e}"),
     }
+}
+
+/// The title saves `desiredFPS` (settings.xml) beside the frame-rate cap and
+/// steps its game clock from it, so a cap of ours over a saved desiredFPS
+/// of another rate runs the world at the wrong speed (#1800: a cap of 60
+/// over a saved 30 ran it at 2x). Keep it at the cap we put in, unless
+/// `desired_fps` is chosen itself. Returns the value written, if any.
+///
+/// # Safety
+/// `block` must be a writable settings block of [`BLOCK_SIZE`] bytes.
+unsafe fn sync_desired_fps(block: *mut u8, opts: &[Opt]) -> Option<u32> {
+    if std::env::var("LARP_SYNC_DESIRED_FPS").as_deref() == Ok("0") {
+        return None;
+    }
+    let cap = opts.iter().find(|o| o.def.key == "frame_rate")?.written()?;
+    let desired = opts.iter().find(|o| o.def.key == "desired_fps")?;
+    if cap <= 0.0 || desired.written().is_some() {
+        return None;
+    }
+    // SAFETY: the caller's block.
+    if unsafe { get(block, desired.def.target) } == Some(cap) {
+        return None;
+    }
+    // SAFETY: as above, and writable (the caller).
+    unsafe { put(block, desired.def.target, cap) };
+    Some(cap.round() as u32)
 }
 
 /// The output this run's first settings apply made current.
@@ -1346,6 +1378,26 @@ fn thread() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desired_fps_follows_our_frame_rate_cap() {
+        let file = file::File::parse("[picture]\nframe_rate = 60\n");
+        let mut opts = options(Path::new("settings.ini"), &file);
+        for o in &mut opts {
+            o.env = None;
+        }
+        let mut block = vec![0u8; BLOCK_SIZE];
+        block[0x49c..0x4a0].copy_from_slice(&30u32.to_le_bytes());
+        // SAFETY: a BLOCK_SIZE buffer of ours.
+        assert_eq!(unsafe { sync_desired_fps(block.as_mut_ptr(), &opts) }, Some(60));
+        assert_eq!(u32::from_le_bytes(block[0x49c..0x4a0].try_into().unwrap()), 60);
+        // SAFETY: as above.
+        assert_eq!(unsafe { sync_desired_fps(block.as_mut_ptr(), &opts) }, None);
+        let file = file::File::parse("[picture]\nframe_rate = 60\ndesired_fps = 30\n");
+        let opts = options(Path::new("settings.ini"), &file);
+        // SAFETY: as above.
+        assert_eq!(unsafe { sync_desired_fps(block.as_mut_ptr(), &opts) }, None);
+    }
 
     #[test]
     fn frame_rate_uses_the_effective_setting_and_keeps_the_title_default_separate() {
