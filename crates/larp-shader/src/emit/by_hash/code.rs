@@ -1762,5 +1762,108 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x9304_0D0C, // 798 s_mul_i32 s4, s12, s13 (the list stride)
         ],
     },
+    // From Ki4o112/vodka 7dd476dc (port of VODKA #533, `Nerr/larp-nerr@913e16e`); not confirmed in game.
+    // CS_RTConstantCostShadowsTileClassificationNormalCones (2620618869072a85): 64 shadowed
+    // lights a 16 x 16 tile, as the PS5 build's program, where this build's takes 16.
+    // the first loop's slots: 64, was 16 (`v_cmp_gt_i32 s[8:9], 16, v52`)
+    Code {
+        len: 12544,
+        fnv: 0xb65c_23c4_01d0_60aa,
+        from: 0xbb4,
+        to: 0xbbc,
+        every_host: true,
+        words: &[
+            0xD484_0008, // v_cmp_gt_i32 s[8:9], 64, v52
+            0x0002_68C0,
+        ],
+    },
+    // the first loop's store of the score in slot v52 (was a 16-way select into v23-v30)
+    Code {
+        len: 12544,
+        fnv: 0xb65c_23c4_01d0_60aa,
+        from: 0x21bc,
+        to: 0x2348,
+        every_host: true,
+        words: &[
+            0xD501_004F, // v_cndmask_b32 v79, v79, -v79, s[2:3] (the title's 0x21cc)
+            0x400A_9F4F,
+            0x0E9E_A34F, // v_mul_legacy_f32 v79, v79, v81 (0x21e4)
+            0xBA80_0881, // s_setreg_imm32_b32 hwreg(MODE, 2, 2), 0 (0x21e8)
+            0x0000_0000,
+            0x7EA2_154F, // v_cvt_f16_f32 v81, v79 (0x21f0)
+            0xD503_0129, // v_add_f32 v41, |v79|, v41 (0x21f4)
+            0x0002_534F,
+            0x2D30_6881, // v_lshrrev_b32 v152, 1, v52: the slot's pair
+            0x3732_6881, // v_and_b32 v153, 1, v52
+            0x3533_3284, // v_lshlrev_b32 v153, 4, v153: its half's shift
+            0xD763_009B, // v_bfm_b32 v155, 16, v153: its half's mask
+            0x0003_3290,
+            0x3738_A2FF, // v_and_b32 v156, 0xffff, v81: the score's f16
+            0x0000_FFFF,
+            0x3539_3999, // v_lshlrev_b32 v156, v153, v156
+            0xBED2_047E, // s_mov_b64 s[82:83], exec
+            0x7EA8_0598, // v_readfirstlane_b32 s84, v152 (the loop over the lanes' pairs)
+            0xD4C2_0056, // v_cmp_eq_u32 s[86:87], s84, v152
+            0x0003_3054,
+            0xBED8_2456, // s_and_saveexec_b64 s[88:89], s[86:87]
+            0xBEFC_0354, // s_mov_b32 m0, s84
+            0x7F34_8778, // v_movrels_b32 v154, v120: the pair
+            0xD54A_009A, // v_bfi_b32 v154, v155, v156, v154: the slot's half replaced
+            0x066B_399B,
+            0x7EF0_859A, // v_movreld_b32 v120, v154
+            0x89FE_587E, // s_xor_b64 exec, exec, s[88:89]
+            0xBF89_FFF5, // s_cbranch_execnz (back to the v_readfirstlane_b32)
+            0xBEFE_0452, // s_mov_b64 exec, s[82:83]
+            0x4A68_6881, // v_add_nc_u32 v52, 1, v52 (the title's v84 = v52 + 1; v52 = v84)
+        ],
+    },
+    // the second loop's slots: 64, was 16 (`v_cmp_gt_i32 s[2:3], 16, v38`)
+    Code {
+        len: 12544,
+        fnv: 0xb65c_23c4_01d0_60aa,
+        from: 0x255c,
+        to: 0x2564,
+        every_host: true,
+        words: &[
+            0xD484_0002, // v_cmp_gt_i32 s[2:3], 64, v38
+            0x0002_4CC0,
+        ],
+    },
+    // the second loop's read of slot v38 (was a 16-way select from v23-v30)
+    Code {
+        len: 12544,
+        fnv: 0xb65c_23c4_01d0_60aa,
+        from: 0x25a8,
+        to: 0x26d8,
+        every_host: true,
+        words: &[
+            0x2058_48FF, // v_max_f32 v44, 1e-4, v36 (the title's 0x25b0)
+            0x38D1_B717,
+            0xBE84_047E, // s_mov_b64 s[4:5], exec (0x25b8)
+            0x7E58_552C, // v_rcp_f32 v44, v44 (0x25bc)
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0) (0x25c0)
+            0xE034_2000, // buffer_load_dwordx2 v[40:41], v40, s[0:3], 0 idxen (0x25c4)
+            0x8000_2828,
+            0x2D30_4C81, // v_lshrrev_b32 v152, 1, v38: the slot's pair
+            0x3732_4C81, // v_and_b32 v153, 1, v38
+            0x3533_3284, // v_lshlrev_b32 v153, 4, v153: its half's shift
+            0xBED2_047E, // s_mov_b64 s[82:83], exec
+            0x7EA8_0598, // v_readfirstlane_b32 s84, v152 (the loop over the lanes' pairs)
+            0xD4C2_0056, // v_cmp_eq_u32 s[86:87], s84, v152
+            0x0003_3054,
+            0xBED8_2456, // s_and_saveexec_b64 s[88:89], s[86:87]
+            0xBEFC_0354, // s_mov_b32 m0, s84
+            0x7F34_8778, // v_movrels_b32 v154, v120: the pair
+            0x89FE_587E, // s_xor_b64 exec, exec, s[88:89]
+            0xBF89_FFF8, // s_cbranch_execnz (back to the v_readfirstlane_b32)
+            0xBEFE_0452, // s_mov_b64 exec, s[82:83]
+            0x2C55_3599, // v_lshrrev_b32 v42, v153, v154: the slot's f16 (low half)
+            0xD4C1_005A, // v_cmp_lt_u32 s[90:91], v38, v52: a slot the first loop wrote
+            0x0002_6926,
+            0xD501_002A, // v_cndmask_b32 v42, 0, v42, s[90:91]
+            0x016A_5480,
+            0x4A4C_4C81, // v_add_nc_u32 v38, 1, v38 (0x26cc)
+        ],
+    },
 ]
 }

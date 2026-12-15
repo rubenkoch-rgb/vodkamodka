@@ -53,6 +53,19 @@ pub(crate) struct Code {
 /// The table.
 pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 
+/// VGPR counts raised for programs whose [`CODE`] entries use registers past the console's
+/// count, by the same key (length and FNV-1a of the code as stored): the count the program is
+/// built with is at least this (`crate::native`). The M0-relative moves index up to it.
+/// - CS_RTConstantCostShadowsTileClassificationNormalCones (2620618869072a85): its 64 light
+///   score slots in v120-v151 and their work registers v152-v156 (see code.rs).
+const VGPRS: &[(usize, u64, u16)] = &[(12544, 0xb65c_23c4_01d0_60aa, 160)];
+
+/// [`VGPRS`] for the program whose code as stored is `code`.
+pub(crate) fn vgprs_at_least(code: &[u8]) -> Option<u16> {
+    let (len, fnv) = (code.len(), code_key(code));
+    VGPRS.iter().find(|e| e.0 == len && e.1 == fnv).map(|e| e.2)
+}
+
 /// The replacement of CS_DefragHeap_ComputeRelocations' scan (0xcc..0x5dc), for the two builds
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
@@ -991,6 +1004,12 @@ fn feed_code(f: &mut Feed, len: usize, fnv: u64) -> bool {
     if let Some(bytes) = lds_rule(len, fnv) {
         f.u64(10);
         f.u32(bytes);
+        any = true;
+    }
+    // [`VGPRS`], by the same code (tag 13: 11 and 12 are taken)
+    if let Some(n) = VGPRS.iter().find(|e| e.0 == len && e.1 == fnv).map(|e| e.2) {
+        f.u64(13);
+        f.u64(u64::from(n));
         any = true;
     }
     any
