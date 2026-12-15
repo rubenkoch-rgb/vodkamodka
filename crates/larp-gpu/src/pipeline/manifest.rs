@@ -252,6 +252,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_VERTEX_DIFF",
     "LARP_REFRESH_COALESCE",
     "LARP_REFRESH_GAP",
+    "LARP_COPY_EPOCH_RANGES",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 4] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP", "LARP_FRAME_MARKS"];
