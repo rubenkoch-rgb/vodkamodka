@@ -721,8 +721,8 @@ pub(crate) struct Stage {
     /// a pipeline that used a shader replacement (`Shader::unreplaced_translated`).
     pub(crate) fallback: bool,
     /// Whether it runs its translation with nothing promoted and no
-    /// replacement (`Shader::unpromoted_translated`) for the NVIDIA sun-tile
-    /// guard or a pipeline layout fallback.
+    /// replacement (`Shader::unpromoted_translated`) for the sun-tile
+    /// guard, a listed shader or a pipeline layout fallback.
     pub(crate) lean: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Arc<Plan>,

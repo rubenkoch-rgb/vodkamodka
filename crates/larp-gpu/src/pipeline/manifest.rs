@@ -158,6 +158,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // pipeline's description or translation follows from it.
     "LARP_COMMITTED_RT_PLACED_TEST",
     "LARP_SUBMIT_AHEAD",
+    "LARP_SAFECOPY_NT",
     "LARP_HIDE_PIPELINE_BANNER",
     "LARP_GAME_LANGUAGE",
     "LARP_WEATHER_FIX",
