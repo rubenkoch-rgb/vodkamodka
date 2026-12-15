@@ -842,6 +842,42 @@ fn work(scheduler: &'static Scheduler, burst: bool, leading: bool) {
         if lanes.finished_waiters > 0 {
             scheduler.finished.notify_all();
         }
+        // The read is finished and published; before the next one a primary
+        // worker leaves the processors to the translators a submission waits
+        // for (`LARP_DSTORAGE_YIELD_MS`, off by default).
+        if !burst && yield_cap_ms() != 0 && larp_gpu::list::thin_submitting() {
+            drop(lanes);
+            yield_to_translators();
+            lanes = scheduler.lock();
+        }
+    }
+}
+
+/// `LARP_DSTORAGE_YIELD_MS=N` (unset or 0: off): after each read, a
+/// decompression worker waits (in 0.25 ms steps, at most N ms, 20 at most)
+/// while a submission of the title is waiting for the translators of its
+/// lists, so the workers do not share the processors with the threads the
+/// frame is waiting for. Reads are only delayed, never dropped or reordered.
+/// From victory-bogdy V2.4 (its AMD scripts set 4).
+fn yield_cap_ms() -> u64 {
+    static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let ms = yield_ms_for(std::env::var("LARP_DSTORAGE_YIELD_MS").ok().as_deref());
+        if ms != 0 {
+            tracing::info!(ms, "dstorage: workers yield to the list translators while a submission waits (LARP_DSTORAGE_YIELD_MS)");
+        }
+        ms
+    })
+}
+
+fn yield_ms_for(asked: Option<&str>) -> u64 {
+    asked.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(20)
+}
+
+fn yield_to_translators() {
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(yield_cap_ms());
+    while larp_gpu::list::thin_submitting() && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_micros(250));
     }
 }
 

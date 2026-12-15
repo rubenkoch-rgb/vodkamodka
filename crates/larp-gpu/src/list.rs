@@ -3395,6 +3395,12 @@ pub fn translator_priority() -> i32 {
     thin::priority()
 }
 
+/// Whether a submission of the title is waiting now for its lists to be
+/// translated by threads of ours (`LARP_DSTORAGE_YIELD_MS` reads it).
+pub fn thin_submitting() -> bool {
+    thin::submitting()
+}
+
 /// Whether list calls are written down and translated by threads of ours
 /// (`LARP_DEFER_LISTS=1`/`auto`).
 pub(crate) fn thin_on() -> bool {

@@ -493,6 +493,12 @@ static WORK: Condvar = Condvar::new();
 const WORKER_QUANTUM: usize = 1;
 static SUBMITTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// A submission of the title is under way: its thread waits for lists of ours
+/// to be translated (`LARP_DSTORAGE_YIELD_MS` reads it).
+pub(crate) fn submitting() -> bool {
+    SUBMITTING.load(Relaxed) != 0
+}
+
 fn default_on_flag(asked: Option<&str>) -> bool {
     !asked.map(str::trim).is_some_and(|v| {
         v == "0"
@@ -679,6 +685,29 @@ fn duplicate_current_thread_handle() -> usize {
     0
 }
 
+/// `LARP_THIN_BOOST=highest` (unset: as before): with the demand policy of
+/// `LARP_THIN_PRIORITY`, a translator a submission waits for runs at
+/// `THREAD_PRIORITY_HIGHEST` (+2) instead of `ABOVE_NORMAL` (+1), so it goes
+/// before the title's threads and the decompression workers for as long as the
+/// frame waits for it. From victory-bogdy V2.4 (its AMD scripts set it).
+fn boost_highest_for(asked: Option<&str>) -> bool {
+    asked.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "highest" | "high" | "2"))
+}
+
+#[cfg(windows)]
+fn boost_level(above: i32) -> i32 {
+    static HIGHEST: OnceLock<bool> = OnceLock::new();
+    let highest = *HIGHEST.get_or_init(|| {
+        let on = priority_mode() == PriorityMode::Demand
+            && boost_highest_for(std::env::var("LARP_THIN_BOOST").ok().as_deref());
+        if on {
+            tracing::info!("deferred lists: translators a submission waits for run at highest priority (LARP_THIN_BOOST)");
+        }
+        on
+    });
+    if highest { windows_sys::Win32::System::Threading::THREAD_PRIORITY_HIGHEST } else { above }
+}
+
 #[cfg(windows)]
 fn set_thread_priority_os(handle: usize, is_self: bool, above_normal: bool) -> bool {
     use windows_sys::Win32::Foundation::HANDLE;
@@ -693,7 +722,7 @@ fn set_thread_priority_os(handle: usize, is_self: bool, above_normal: bool) -> b
     } else {
         return false;
     };
-    let level = if above_normal { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
+    let level = if above_normal { boost_level(THREAD_PRIORITY_ABOVE_NORMAL) } else { THREAD_PRIORITY_NORMAL };
     // SAFETY: `target` is either this thread's pseudo-handle or a live worker handle.
     unsafe { SetThreadPriority(target, level) != 0 }
 }
