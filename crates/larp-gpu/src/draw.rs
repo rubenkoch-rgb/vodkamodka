@@ -9813,7 +9813,9 @@ impl State {
                 let view = self.single(heap_key, host)?;
                 // SAFETY: a live buffer.
                 let width = unsafe { buffer.GetDesc() }.Width;
-                host.raw_at(view, buffer, 0, width);
+                // A refused view of the chunk is not cached; the table's
+                // slots roll back (`try_table_slots`).
+                host.raw_at(view, buffer, 0, width)?;
                 self.list_views.insert((heap_key, chunk), view);
                 self.last_list_view = (heap_key, chunk, view);
                 Some(())
@@ -10064,10 +10066,7 @@ impl State {
                     constants(larp_shader::emit::CONSTANTS_IN_HEAP | units)
                 }
                 Ok(Some(Constants::At(buffer, offset))) => {
-                    let index = self.single(heap_key, host)?;
-                    // (With the room a constant buffer view of them had:
-                    // each source holds them on 256 bytes.)
-                    host.raw_at(index, &buffer, offset, u64::from(size).next_multiple_of(256));
+                    let index = self.constant_slot(heap_key, host, &buffer, offset, size)?;
                     count(constant_kind);
                     count(constant_made_kind);
                     constants(index)
@@ -10182,6 +10181,30 @@ impl State {
         {
             repeat_differs("a buffer object's use under an open write lock", address, self.seen.opened);
         }
+    }
+
+    /// A constant view's raw slot. A refused view reads zeros for this
+    /// entry (the list's null constants slot) without dropping the draw;
+    /// the unpublished slot is given back where it can be.
+    fn constant_slot(
+        &mut self,
+        heap_key: usize,
+        host: &crate::descriptor::host::HostHeap,
+        buffer: &ID3D12Resource,
+        offset: u64,
+        size: u32,
+    ) -> Option<u32> {
+        let index = self.single(heap_key, host)?;
+        // (With the room a constant buffer view of them had: each source
+        // holds them on 256 bytes.)
+        let len = u64::from(size).next_multiple_of(256);
+        if host.raw_at(index, buffer, offset, len).is_none() {
+            if self.singles.heap == heap_key && self.singles.remaining.start == index + 1 {
+                self.singles.remaining.start = index;
+            }
+            return self.null_constants(heap_key, host);
+        }
+        Some(index)
     }
 
     /// The slot of the list's own, in the view heap `heap_key`, that reads
