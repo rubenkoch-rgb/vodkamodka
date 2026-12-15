@@ -26,6 +26,20 @@ Also in:
   render-side water disturbers in step with their rotation. Off by default in code; set to `1` in
   the launcher environment on this PC. In `probe` mode 9 % of the generations were out of order on
   this card; with `1` every fault counter stays at 0. Frame rate unchanged (46.7 / 47.6 fps).
+- Wave64 lane pairs read the second dword under a regional ballot, and `v_readlane` picks the half
+  by lane bit 5 (larpcity/larp #5604 via VictoryX-dev/Revive #153).
+- Sampler descriptions are cleaned before they reach D3D12 (address modes, compare, NaN and inverted
+  LOD ranges, border), with point-mip anisotropy where `D3D12_OPTIONS19` reports it (larp #6531 via
+  Revive #151). Plain samplers now carry `ComparisonFunc = NEVER`, so `LARP_MIP_BIAS` would reach
+  more of them; it is not set on this PC.
+- Self-copies and flagless depth clears that D3D12 rejects are skipped, and `ResolveQueryData` is
+  bounded (larp #6533 via Revive #151).
+- VODKA #2784: the lighting and phase 11 split recording from 0.7.4 no longer races on the deferred
+  lighting globals (`LARP_LIGHTING_3WAY_SYNC` defaults to `past46`), keeps Part A2's `dil`, clears
+  the phase 11 render-target flag and loses the LPT wait convoy.
+
+The last four are covered by the test suites and by the full translate and pipeline sweep (25,758
+pipelines before and after, same failure list); they have not been checked in play yet.
 
 Known and open on this card: black stepped ground tiles at sandy shores (VODKA #2206), doubled
 contours around the driven car with FSR frame generation from 30 fps, brightness pumping, stair-stepped
