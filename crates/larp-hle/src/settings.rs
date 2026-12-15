@@ -147,6 +147,18 @@ pub fn first_person_fov() -> Option<f32> {
     (degrees != 0).then_some(f32::from(degrees))
 }
 
+// The F10 time of day: 0 none, else the hour + 1; and how often it was asked, so the
+// weather thread sets the clock once per change (`apps/larp` `gameclock`).
+static TIME_OF_DAY: AtomicU8 = AtomicU8::new(0);
+static TIME_OF_DAY_ASKED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The hour last chosen in F10 (None: the game's own clock) and a counter that moves with
+/// every choice.
+pub fn time_of_day() -> (Option<u8>, u32) {
+    let hour = TIME_OF_DAY.load(Ordering::Relaxed);
+    ((hour != 0).then(|| hour - 1), TIME_OF_DAY_ASKED.load(Ordering::Relaxed))
+}
+
 // The menu writes only the choice. The weather thread owns all game memory changes.
 static RAIN_FIX: AtomicU8 = AtomicU8::new(0);
 static RAIN_HOOK: AtomicBool = AtomicBool::new(false);
@@ -294,7 +306,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             }
             _ => None,
         },
-        Target::FirstPersonFov | Target::NeuralRendering | Target::NeuralRenderingScale | Target::RainFix => None,
+        Target::FirstPersonFov | Target::TimeOfDay | Target::NeuralRendering | Target::NeuralRenderingScale | Target::RainFix => None,
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::PanelScale => parse_panel_scale_env(&text),
@@ -338,6 +350,10 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::FirstPersonFov => FIRST_PERSON_FOV.store(value.unwrap_or(0.0) as u8, Ordering::Relaxed),
+        Target::TimeOfDay => {
+            TIME_OF_DAY.store(value.map_or(0, |h| h as u8 + 1), Ordering::Relaxed);
+            TIME_OF_DAY_ASKED.fetch_add(1, Ordering::Relaxed);
+        }
         // Read once, at the first translation; the aim vignette by `apps/larp` through
         // [`screen_effect_kept`].
         Target::ScreenEffect(effect) => {
@@ -386,6 +402,7 @@ fn ours_status(target: Target) -> String {
         Target::TrafficDensity => crate::population::traffic_status(),
         Target::FirstPerson
         | Target::FirstPersonFov
+        | Target::TimeOfDay
         | Target::ScreenEffect(_)
         | Target::DrawScale
         | Target::PanelScale
@@ -798,6 +815,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::FirstPersonFov
+            | Target::TimeOfDay
             | Target::ScreenEffect(_)
             | Target::DisplayMode
             | Target::Hdr
@@ -842,6 +860,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::FirstPersonFov
+            | Target::TimeOfDay
             | Target::ScreenEffect(_)
             | Target::DisplayMode
             | Target::Hdr

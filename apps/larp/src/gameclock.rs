@@ -57,9 +57,12 @@ fn wanted() -> Option<Wanted> {
 struct State {
     valid_since: Option<Instant>,
     applied: bool,
+    /// The F10 time-of-day counter last seen; the first look only notes it, so a choice
+    /// saved from an earlier session does not move the clock at start.
+    menu_seen: Option<u32>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { valid_since: None, applied: false });
+static STATE: Mutex<State> = Mutex::new(State { valid_since: None, applied: false, menu_seen: None });
 
 /// The title's clock: weekday, day, month, year, hour, minute, second, ms.
 const HOUR: usize = 4 * 4;
@@ -71,7 +74,6 @@ const MS: usize = 7 * 4;
 /// Only on the title's weather thread right after its dynamic update, with
 /// `clock` the address of the title's clock in the verified image.
 pub(crate) unsafe fn tick(clock: usize) {
-    let Some(w) = wanted() else { return };
     let read = |off: usize| unsafe { std::ptr::read_volatile((clock + off) as *const i32) };
     let (year, month, day, hour, minute, second) = (read(12), read(8), read(4), read(HOUR), read(MINUTE), read(SECOND));
     let valid = (1970..2600).contains(&year)
@@ -89,10 +91,24 @@ pub(crate) unsafe fn tick(clock: usize) {
     if since.elapsed() < SETTLE {
         return;
     }
+    let write = |off: usize, v: i32| unsafe { std::ptr::write_volatile((clock + off) as *mut i32, v) };
+    let (menu_hour, asked) = larp_hle::settings::time_of_day();
+    let seen = *s.menu_seen.get_or_insert(asked);
+    if seen != asked {
+        s.menu_seen = Some(asked);
+        if let Some(h) = menu_hour {
+            write(HOUR, i32::from(h));
+            write(MINUTE, 0);
+            write(SECOND, 0);
+            write(MS, 0);
+            tracing::info!(from = format!("{hour:02}:{minute:02}"), to = format!("{h:02}:00"), "game clock: time of day set from F10");
+            return;
+        }
+    }
+    let Some(w) = wanted() else { return };
     let off_by = ((hour * 60 + minute) - (w.hour * 60 + w.minute)).rem_euclid(24 * 60);
     let set = !s.applied || (w.freeze && off_by != 0);
     if set {
-        let write = |off: usize, v: i32| unsafe { std::ptr::write_volatile((clock + off) as *mut i32, v) };
         write(HOUR, w.hour);
         write(MINUTE, w.minute);
         write(SECOND, 0);

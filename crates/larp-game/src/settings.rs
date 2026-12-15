@@ -69,6 +69,9 @@ pub enum Target {
     FirstPerson,
     /// Horizontal field of view in whole degrees at 16:9. Default leaves the camera alone.
     FirstPersonFov,
+    /// Sets the title's time of day to a whole hour when it is changed in F10 (`apps/larp`
+    /// `gameclock`); the clock then runs on. Default leaves the clock alone.
+    TimeOfDay,
     /// One of the title's screen effects ([`ScreenEffect`]): 0 left out, 1 kept (the
     /// title's own look).
     ScreenEffect(ScreenEffect),
@@ -119,6 +122,7 @@ impl Target {
             Target::TextureDetail => Some("full"),
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("game"),
+            Target::TimeOfDay => Some("game"),
             Target::ScreenEffect(_) => Some("on"),
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
@@ -149,6 +153,7 @@ impl Target {
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::FirstPersonFov
+            | Target::TimeOfDay
             | Target::ScreenEffect(_)
             | Target::DisplayMode
             | Target::Hdr
@@ -340,6 +345,12 @@ macro_rules! numbers {
     };
 }
 
+const HOURS: &[Choice] = &[
+    c("00:00", 0.0), c("01:00", 1.0), c("02:00", 2.0), c("03:00", 3.0), c("04:00", 4.0), c("05:00", 5.0),
+    c("06:00", 6.0), c("07:00", 7.0), c("08:00", 8.0), c("09:00", 9.0), c("10:00", 10.0), c("11:00", 11.0),
+    c("12:00", 12.0), c("13:00", 13.0), c("14:00", 14.0), c("15:00", 15.0), c("16:00", 16.0), c("17:00", 17.0),
+    c("18:00", 18.0), c("19:00", 19.0), c("20:00", 20.0), c("21:00", 21.0), c("22:00", 22.0), c("23:00", 23.0),
+];
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
@@ -669,6 +680,16 @@ pub const SETTINGS: &[Setting] = &[
             100, 101, 102, 103, 104, 105, 106, 107, 108, 109,
             110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120,
         ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "time_of_day",
+        page: Page::Picture,
+        label: "Time of day",
+        about: "Sets the clock to this hour when you change it here; it then runs on as usual. Game build 1.0.2.1 only.",
+        target: Target::TimeOfDay,
+        choices: HOURS,
         when: When::Now,
         env: None,
     },
