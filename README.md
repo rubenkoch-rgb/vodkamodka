@@ -228,6 +228,7 @@ Optional environment variables for troubleshooting are listed below. Restart the
 | `LARP_LAZY_PIPELINES=1` | Skip replay of the full pipeline list. Compute, bake, cull and previously used graphics pipelines still load at startup. Leave Lazy Pipeline Compilation off for the smoothest first visit to a scene. |
 | `LARP_PIPELINE_BANNER=startup` | Show compilation progress only during startup. The launcher's hide option still takes precedence. |
 | `LARP_KEEP_GRAPHICS_PIPELINES=base` | Keep extra base pipelines in RAM. `all` adds quad variants. Both can increase startup time and memory use. Extra retention stops below 4 GiB of physical or commit headroom. Leave unset for selective preloading. |
+| `LARP_NATIVE_FOLIAGE=1` | Experimental native mesh shaders for rigid/skinned foliage and ground cover. Off by default; uses a corrected packed-meshlet mapping but still needs in-game comparison. May change geometry if the title's packed meshlet assumptions differ. |
 | `LARP_RR_PREWARM_SR=0` | Skip early creation of the fallback upscaler on high-memory GPUs. |
 | `LARP_LEAN_SHADERS=<hash>,<hash>` | Run pipelines with the listed shader hashes without promoted bindings or shader replacements, on any GPU. No Prepare Shaders run is needed. Use it to find the shaders behind an artifact that `LARP_PROMOTE_BINDINGS=0` removes; see [Visual regression checks](docs/visual-regression.md#narrowing-down-promoted-binding-artifacts). |
 | `LARP_DLSS_KEEP_SR=0` | Release Super Resolution while Ray Reconstruction is active to conserve VRAM. A transition can take longer. |
