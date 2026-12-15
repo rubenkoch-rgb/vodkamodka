@@ -19401,7 +19401,7 @@ mod prelude_sends_tests {
 #[cfg(test)]
 mod borderless_tests {
     use super::{
-        ASKED_BORDERLESS, ASKED_WINDOWED, Borderless, PerMonitorDpiAwareness, fit_aspect,
+        ASKED_BORDERLESS, ASKED_WINDOWED, Borderless, PerMonitorDpiAwareness, aspect_off, fit_aspect,
         startup_borderless,
     };
 

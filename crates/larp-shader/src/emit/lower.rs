@@ -3928,7 +3928,17 @@ impl<'a> Lower<'a> {
                     s.lds_dwords += n_host_waves;
                 }
             }
-            if console_lanes || one_wave && s.lds_dwords > 0 {
+            // A compute program with a `v_readfirstlane_b32` that is no waterfall
+            // loop's must run at the console's wave width on a host with waves of
+            // 64 (AMD): left to the driver, a wave32 8x8 tile pass may run in waves
+            // of 64 and give lane 0's value to both console waves in one. Not on a
+            // host limited to 32 lanes, which cannot declare 64. (VictoryX-dev/Revive #146)
+            let needs_first_lane_wave = (!host_uses_wave32() || wave == 32)
+                && insts().any(|i| {
+                    i.name() == "v_readfirstlane_b32"
+                        && !i.writes.first().is_some_and(|w| x.res.waterfall.reads.contains(&w.1))
+                });
+            if console_lanes || one_wave && s.lds_dwords > 0 || needs_first_lane_wave {
                 s.wave_size = Some(wave);
             }
         }
@@ -6043,6 +6053,16 @@ impl<'a> Lower<'a> {
                         return Err("a lane mask exchanged where not every lane runs");
                     }
                     xy = self.exchange_halves(at, xy.0);
+                } else if self.mask_data == MaskData::Host && !self.x.native.wave64 && !host_uses_wave32() {
+                    // A wave32 pixel or vertex program cannot declare its wave size,
+                    // so a host wave of 64 runs two console waves of 32: lanes 0..31
+                    // take the ballot's first dword, lanes 32..63 its second.
+                    // (VictoryX-dev/Revive #146)
+                    let i32t = self.s.t.i32;
+                    let lane = self.s.op(at, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+                    let k32 = self.s.m.i32(32);
+                    let in_hi = self.s.m.cmp(at, pred::IUGE, lane, k32);
+                    xy.0 = self.s.m.select(at, in_hi, xy.1, xy.0);
                 }
                 self.ballots.insert(lo, xy);
                 xy
@@ -14227,6 +14247,22 @@ impl<'a> Lower<'a> {
                     }
                     return int(self, r);
                 }
+                let lane = if self.mask_data == MaskData::Host
+                    && !matches!(lane, V::Const(_))
+                    && !self.x.native.wave64
+                    && !host_uses_wave32()
+                {
+                    // In a wave32 pixel or vertex program run in host waves of 64, a
+                    // computed lane (from `s_ff1` or `v_mbcnt` over this half's
+                    // ballot) counts from this console wave's first lane: add the
+                    // half's 32 so lanes 32..63 read their own wave. (VictoryX-dev/Revive #146)
+                    let me = self.s.op(self.cur, "waveGetLaneIndex", Attr::ReadOnly, self.s.t.i32, 111, &[]);
+                    let k32 = self.s.m.i32(32);
+                    let base = self.s.m.bin(self.cur, Bin::And, me, k32);
+                    self.s.m.bin(self.cur, Bin::Or, lane, base)
+                } else {
+                    lane
+                };
                 let r = self.read_lane(a, lane);
                 int(self, r)
             }
@@ -15484,9 +15520,14 @@ impl<'a> Lower<'a> {
                             true
                         }
                         Some(&Operand::Scalar { code, .. }) => {
-                            inst.read(Reg::S(code)).is_some_and(|m| {
+                            let ballot = inst.read(Reg::S(code)).is_some_and(|m| {
                                 self.x.st.masks.contains_key(&m) || self.x.st.highs.contains_key(&m)
-                            })
+                            });
+                            // A ballot over this console wave's half of a host wave of
+                            // 64 (`mask_dword`): the count below is from the half's
+                            // first lane. (VictoryX-dev/Revive #146)
+                            wrap_lane_id = ballot && !self.x.native.wave64 && !host_uses_wave32();
+                            ballot
                         }
                         _ => false,
                     };
@@ -19118,6 +19159,87 @@ pub(super) mod int_image_load_tests {
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         }
+    }
+
+    #[test]
+    fn wave32_pixel_ballot_mbcnt_and_readlane_split_halves_on_wave64_only() {
+        // (VictoryX-dev/Revive #146) A wave32 pixel program with a real ballot
+        // (`vcc_lo`), `s_bcnt1`, `s_ff1` + `v_readlane` and `v_mbcnt` of the ballot:
+        // on a host with waves of 64, lanes 32..63 are a second console wave and
+        // take the ballot's second dword, `lane & 31` and `| 32`; on one of 32
+        // nothing of that is emitted.
+        let mut words = Vec::new();
+        words.extend_from_slice(&vop3(0x365, 4, 193, 128, 128)); // v_mbcnt_lo_u32_b32 v4, -1, 0
+        words.push(0x7C00_0000 | (0xC1 << 17) | (4 << 9) | 128); // v_cmp_lt_u32 vcc_lo, 0, v4
+        words.push(0xBE80_0000 | (4 << 16) | (0x0F << 8) | 106); // s_bcnt1_i32_b32 s4, vcc_lo
+        words.push(0xBE80_0000 | (5 << 16) | (0x13 << 8) | 106); // s_ff1_i32_b32 s5, vcc_lo
+        words.extend_from_slice(&vop3(0x360, 6, 256 + 4, 5, 128)); // v_readlane_b32 s6, v4, s5
+        words.extend_from_slice(&vop3(0x365, 5, 106, 128, 128)); // v_mbcnt_lo_u32_b32 v5, vcc_lo, 0
+        words.push(vop1(0x006, 4, 4)); // v_cvt_f32_u32 v4, s4
+        words.push(vop1(0x006, 5, 256 + 5)); // v_cvt_f32_u32 v5, v5
+        words.push(vop1(0x006, 6, 6)); // v_cvt_f32_u32 v6, s6
+        words.extend_from_slice(&[0xF800_180F, 0x0606_0504, S_ENDPGM]);
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 0,
+                db_shader_control: 0,
+                cb_shader_mask: 0,
+                patches: Vec::new(),
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let target = super::SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let lower_for = |host_wave32: bool| {
+            let was = super::TEST_HOST_WAVE32.replace(Some(host_wave32));
+            let lowered = super::lower(&super::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: vec![target.clone()],
+                prims: Vec::new(),
+                mesh_stride: 0,
+            });
+            super::TEST_HOST_WAVE32.set(was);
+            lowered.expect("lower").dxil
+        };
+        let ands = |dxil: &[u8]| {
+            let mut n = 0;
+            dxil_records(dxil, |blk, code, ops| {
+                // FUNCTION_BLOCK INST_BINOP, opcode 10 = and
+                if blk == 12 && code == 2 && ops.get(2) == Some(&10) {
+                    n += 1;
+                }
+            });
+            n
+        };
+        let w64 = lower_for(false);
+        let w32 = lower_for(true);
+        assert_ne!(w64, w32);
+        assert!(ands(&w64) > ands(&w32), "wave64 host: half-wave masks ({} vs {})", ands(&w64), ands(&w32));
     }
 
     pub(super) fn emit_program(native: &NativeProgram, p: &ir::Program) -> Vec<u8> {
