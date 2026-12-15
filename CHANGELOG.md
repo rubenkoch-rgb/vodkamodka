@@ -37,9 +37,19 @@ Also in:
 - VODKA #2784: the lighting and phase 11 split recording from 0.7.4 no longer races on the deferred
   lighting globals (`LARP_LIGHTING_3WAY_SYNC` defaults to `past46`), keeps Part A2's `dil`, clears
   the phase 11 render-target flag and loses the LPT wait convoy.
+- Six stability fixes ported from LarpCity: copyback sources are kept until the submission ends
+  (#6889), satisfied fence waits survive deferred signal batches (#6859), refused buffer SRVs are
+  cleared (#6858), the BVH index count is not read without an index buffer (#6856), MSAA resolves
+  are validated (#6862), and piece upload reservations wake their waiters on cancellation (#6855).
+- Five small CPU savings from open VODKA PRs: fixed-size GPU commands appended in one operation
+  (#2737), no pipeline state summaries outside diagnostics (#2745), completed mip levels tracked
+  with a mask per slice (#2764), texture relocation candidates grouped in place (#2770), shared
+  pipeline keys stored inline (#2779). No frame rate change measured (40.6 against 41.1 fps, same
+  night scene).
+- `LARP_FRAME_MARKS`: a per-frame timestamp ring for diagnostics, off by default.
 
 The last four are covered by the test suites and by the full translate and pipeline sweep (25,758
-pipelines before and after, same failure list); they have not been checked in play yet.
+pipelines before and after, same failure list); and by two short runs in play (start, load, camera pan, clean exit, no new warnings).
 
 Known and open on this card: black stepped ground tiles at sandy shores (VODKA #2206), doubled
 contours around the driven car with FSR frame generation from 30 fps, brightness pumping, stair-stepped
