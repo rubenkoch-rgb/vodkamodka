@@ -1,5 +1,128 @@
 # Changelog
 
+## 0.7.5-amd.1 (vodkamodka) - VODKA 0.7.5 under the RX 7900 XTX layer (15.12.2026)
+
+Merged [VODKA v0.7.4](https://github.com/skuza-oss/vodka/releases/tag/v0.7.4) (`18b1fcf3`) and the
+v0.7.5 bump (`926b76cb`). Where VODKA brings its own version of something vodkamodka had ported,
+VODKA's is taken: the sharded texture event readers, the DirectStorage staging floor
+(`LARP_DSTORAGE_STAGING_MB` is gone), `LARP_HEAP_DIRECT` (now opt-in) and the rectangle mode from
+`prepare_for`. Kept on top: the AMD frame generation proxy and its pacing anchor, HUD-less capture,
+Anti-Lag 2 and everything in the entries below.
+
+Measured on the RX 7900 XTX at 3440x1440, FSR Quality, HDR, frame generation off, 60 cap, same view:
+43.3 fps before (p99 27.3 ms), 46.3 fps after (p99 24.7 ms). All 26,148 programs translate and
+validate.
+
+Also in:
+- Wave32 programs on Wave64 hosts (ported from VictoryX-dev/Revive #146): ballot halves for lanes
+  32-63, `v_mbcnt`, `v_readlane` and compute `v_readfirstlane`.
+- The borderless window is fitted again when the title stretches a 21:9 picture over a 32:9
+  monitor (it showed stretched until Alt+Enter twice).
+- VODKA #2571: the sun-tile depth pass and classifier (`2f03a2df10503cef`, `9991e29feaa26e3e`) run
+  with unpromoted bindings on every vendor. It does not cure the black stepped ground at the shore
+  on this card (checked in play); kept because it is harmless here.
+- VODKA #2585: dark strips on water in the tiled local-light pass.
+
+Known and open on this card: black stepped ground tiles at sandy shores (VODKA #2206), doubled
+contours around the driven car with FSR frame generation from 30 fps, brightness pumping, stair-stepped
+power lines.
+
+Two `larp-gpu` tests fail as they do upstream: the Frame Warp test needs `nvngx_latewarp.dll`, and
+`texture_threads(16)` expects 4 where the pool answers 2.
+
+## 0.7.3-amd.2 (vodkamodka) - picture and stability fixes from open VODKA PRs (14.12.2026)
+
+On top of 0.7.3-amd.1, open VODKA pull requests that touch Radeon RX 7000 picture faults or crashes:
+- #1928: the tinted car glass and sunroofs (`c5d4ff74b695d1f2`) leave at the kill on AMD instead of
+  showing flickering dark 2x2 quads (VODKA #1926, RX 9070 XT tested in play). vodkamodka keeps
+  its five RDNA exclusions next to it; unset and `rdna-exclusions` key the translation cache as
+  `rdna-exclusions+glass`, `LARP_KILLS_GO_ON=all` restores the old translation.
+- #1975 (from LarpCity 00779b82): wave32 pixel and vertex programs keep lane ids 0-31 on 64-lane
+  host waves (Radeon), fixing a repeated lane id in a glass shader.
+- #2178: a broken lane table fails that one translation instead of aborting the process
+  (`0xC0000409`, VODKA #2067).
+- #2192, #2169: no FSR context creation, dispatch or FidelityFX version discovery on a removed
+  device, so a driver reset ends with a clean error instead of a second fault.
+
+Ported from larpcity/larp and larp-amd, built and swept on the RX 7900 XTX (all 26,148 programs
+translate, all 25,758 pipelines compile, no compiler crash):
+- `LARP_FSR_AUTO_EXPOSURE=0` and `LARP_FSR_PRE_EXPOSURE=<number>` (larpcity #1206): opt-in, for
+  brightness pumping; the game asks FSR for automatic exposure (`flags=0x29`). Unset keeps the
+  title's flags.
+- A tabled raw view's shift is read from t253, not its packed bits (larpcity 3bc997b1): black
+  flickering blocks.
+- `CS_Emit_Static_Sphere` (`06cf47dbd76827cd`) joins the guarded idle LDS reads (larpcity 94d17b14).
+- Streamed geometry is committed whole on cards with 14 GiB or more instead of tile-mapped
+  (larpcity #5499), against streaming hitches; `LARP_GEOMETRY_WHOLE=0` turns it off.
+- `LARP_LOOP_EXIT` on by default on RDNA 3 under Windows (larp-amd ca64b8f7): loops leave through
+  their own exit at the iteration limit, fewer live registers in AMD's compiler. `LARP_JOIN_EDGES`
+  from the same change stays opt-in: it crashed the driver's compiler on three decal programs.
+  Both key the shader cache, so shaders are translated again once.
+
+Diagnostics: info lines name where the interface is composited when no HUD-less colour is copied,
+and how many planes frame generation is given over the picture.
+
+Checked and already in 0.7.3: #2060 (ray query fields read only after a hit). Taken and reverted: #2209 (shoreline float textures kept separate with extra flags): the first
+run on the RX 7900 XTX showed red water with it, and its author had not tested it in game. Not taken: #2259
+(shadow reconstruction, tested on NVIDIA only), #2116 (VirtualFree guard, large and untested on
+0.7.3), #2198 (opt-in variant of #1928).
+
+## 0.7.3-amd.1 (vodkamodka) - VODKA 0.7.3 + vodka-rdna 1.4.1-pre.2 (14.12.2026)
+
+Rebuilt on [VODKA v0.7.3](https://github.com/skuza-oss/vodka/releases/tag/v0.7.3) (promoted
+root bindings, shared constant buffers, early-depth recovery, faster BCPack, CPU scheduling and
+streaming pacing, RT generation lifetime). The AMD layer of 0.7.1-amd.2 below is kept, with:
+- `CLASS_CONE_MUL` (new in 0.7.2) stays off on Radeon as in VODKA; NaN/Inf-safe `FAST_FP` stays on.
+- Ray tracing follows VODKA 0.7.2+, which took over vodka-rdna 1.4.1's RT lifetime and UAV
+  barrier work (VODKA reviewed vodka-rdna through `20b03d55`).
+- `LARP_ANISOTROPY` also applies on VODKA's promoted root signatures.
+- DirectStorage keeps vodka-rdna's adaptive staging floor and the transient-read retries next to
+  VODKA 0.7.3's burst workers.
+- Open VODKA pull requests merged ahead of upstream: #1881 (hair and beards no longer flash grey
+  for a frame, most often at 30 fps), #1828 (ordinary draws skip the rectangle pipeline lookup),
+  #1920 (quad history lookups without temporary strings).
+
+## 0.7.1-amd.2 (vodkamodka) - VODKA 0.7.1 + vodka-rdna 1.4.1-pre.2 (14.12.2026)
+
+Rebuilt on the official [VODKA v0.7.1](https://github.com/skuza-oss/vodka) release (particle fix,
+shader preparation, streaming and stability fixes, water reflections, and the Radeon fixes VODKA
+took over from vodka-rdna). vodkamodka's earlier pre-release merge of vodka's "next" branch is
+replaced by the reviewed release. On top, only what 0.7.1 does not have:
+
+Radeon defaults (RX 6000/7000):
+- NaN/Inf-safe fast float math (`0x19`, no `FAST_MUL_LEGACY`) instead of 0.7.1's fully
+  conservative Radeon mask: keeps the 8-15 % shader speed without black shadow patches
+  (vodka-rdna 1.4.0). `LARP_AMD_FAST_FP=1` full fast math, `=0` 0.7.1's conservative mask.
+  RX 9000 keeps full fast math.
+- The five device-removing pixel programs keep their kills by default on AMD (0.7.1: opt-in
+  `LARP_KILLS_GO_ON=rdna-exclusions`); widened joins stay per lane on AMD (larp-amd #419).
+- Even frame starts (`LARP_EVEN_PACING=0` off), three swap chain buffers (`LARP_SWAP_BUFFERS`),
+  RT warm-up hold on AMD (`LARP_RT_HOLD_FRAMES`), shadow draws wait for their pipeline
+  (`LARP_SHADOW_WAIT`), DirectStorage retries on transient Windows read errors.
+
+FSR frame generation (AMD proxy swap chain): HUD-less capture without UI ghosting, cadence guard,
+HDR10 path, AMD Anti-Lag 2 (F10 Picture), and from vodka-rdna 1.4.1-pre.2 a 4-frame HUD-less ring
+so frame N+1 never overwrites frame N's copy while the proxy still interpolates.
+FSR upscaler: aliased inputs resolved before their state transitions; `LARP_FSR_VERSION` pins a
+provider (vodka-rdna 1.4.1-pre.2).
+
+Ray tracing (vodka-rdna 1.4.1-pre.1): in-place top-level swaps wait for the rebuilding list,
+replaced or evicted structures stay held by the command list (`0x887A0006` page faults), a global
+UAV barrier after builds on the title's scratch.
+
+Streaming/CPU (vodka-rdna #79, #80): GPU_UPLOAD direct fed heap, opt-in task-graph join wake-up
+(`LARP_JOIN_WAKE`), adaptive DirectStorage staging, at most 8 decompression workers on 12+ threads,
+sharded texture-event pool.
+
+Picture: opt-in anisotropic filtering for surface textures (`LARP_ANISOTROPY=2/4/8/16`, also static
+samplers; DirectX 12 ignores the driver's setting) and the secondary LOD bias of console samplers.
+
+Build: `target-cpu=znver4`, one codegen unit.
+
+Not taken: vodka-rdna's 8-10 GB VRAM paging, launcher presets/mods/diagnostic UI (VILauncher builds
+the runtime only), RDNA 2-only fixes, DCC/HTILE opt-in; vodka-rdna's spin-wait polling (off by
+default there) and its low-4 GiB guard (0.7.1 has its own reserve).
+
 ## 0.7.5 - 1-click Reflex 2 Frame Warp runtime installer
 
 **Upgrading from v0.7.2, v0.7.3, or v0.7.4?** Keep your existing shader cache. v0.7.5 preserves **100% of existing CPU VSH5 shader translations and cached PSO blobs** with **zero full shader rebuild**.
