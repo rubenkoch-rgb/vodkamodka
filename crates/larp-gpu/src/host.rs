@@ -2786,6 +2786,20 @@ const GPU_TWIN_SYNCED: u8 = 3;
 const MOST_PENDING_CLOSES: usize = 64;
 static PENDING_CLOSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Whether title workers may leave a list open for the submitter to append
+/// its prelude to (`LARP_PARK_CLOSE=0` closes every list on its worker,
+/// taking the native close off the submitting thread for an A/B).
+fn park_closes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_PARK_CLOSE").map_or(true, |v| v.trim() != "0");
+        if !on {
+            tracing::info!("LARP_PARK_CLOSE=0: title lists close on their workers");
+        }
+        on
+    })
+}
+
 /// Timestamps per list (diagnostics); commands past them are not timed.
 #[cfg(feature = "diagnostics")]
 pub(crate) const STAMPS: u32 = 4096;
@@ -12559,7 +12573,7 @@ impl HostList {
     /// appended after the title's final command.
     pub(crate) fn close_title(&self) {
         self.prepare_close();
-        let can_park = self.gpu_work.load(Ordering::Relaxed) >= GPU_COMMANDS && late() && !dred_on();
+        let can_park = self.gpu_work.load(Ordering::Relaxed) >= GPU_COMMANDS && late() && !dred_on() && park_closes();
         #[cfg(feature = "diagnostics")]
         let can_park = can_park && crate::capture::folder().is_none() && !crate::passrec::on();
         if can_park
