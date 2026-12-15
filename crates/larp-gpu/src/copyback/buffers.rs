@@ -213,7 +213,6 @@ struct Kepts {
     by_resource: HashMap<usize, Arc<Kept>>,
     /// By the buffer's mapped address: what the check finds a reader's
     /// pointer in.
-    #[cfg(feature = "diagnostics")]
     by_data: HashMap<usize, Arc<Kept>>,
     /// Asked for with a host copy already made (a write sent before the
     /// ask), or owed a copy that no list could take: copied once behind
@@ -403,7 +402,6 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
             return Ok(data);
         }
         kepts.by_resource.insert(resource, k.clone());
-        #[cfg(feature = "diagnostics")]
         kepts.by_data.insert(data, k.clone());
         if before.is_some() {
             kepts.first.push((k.clone(), copy));
@@ -432,7 +430,6 @@ pub(crate) fn forget(resource: usize) {
         let Some(k) = kepts.by_resource.remove(&resource) else {
             return;
         };
-        #[cfg(feature = "diagnostics")]
         kepts.by_data.remove(&k.data);
         kepts.first.retain(|(f, _)| !Arc::ptr_eq(f, &k));
         k
