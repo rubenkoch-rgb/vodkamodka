@@ -546,6 +546,8 @@ struct Site {
     base: usize,
     globals: WeatherGlobals,
     default_on: bool,
+    /// The title clock is mapped writable (`crate::gameclock`).
+    clock_ok: bool,
 }
 
 static SITE: OnceLock<Site> = OnceLock::new();
@@ -655,6 +657,10 @@ impl Site {
 /// `STATE` serializes only Rust-side bookkeeping, not foreign game writers.
 pub(crate) unsafe fn tick() {
     let Some(site) = SITE.get() else { return };
+    if site.clock_ok {
+        // SAFETY: the weather thread after its update; the clock was checked at install.
+        unsafe { crate::gameclock::tick(site.base + site.globals.clock) };
+    }
     let enabled = larp_hle::settings::rain_fix().unwrap_or(site.default_on);
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if !enabled && state.fx.is_none() && state.patches == [None; 2] {
@@ -753,6 +759,8 @@ pub(crate) fn install(hash: &str, base: usize, size: usize, weather_hooked: bool
         base,
         globals: w.globals,
         default_on,
+        clock_ok: w.globals.clock.checked_add(32).is_some_and(|end| end <= size)
+            && mapped(base + w.globals.clock, 32, true),
     });
     larp_hle::settings::set_rain_hook_available();
     tracing::info!(
@@ -1056,6 +1064,7 @@ mod tests {
             base: 0,
             globals,
             default_on: false,
+            clock_ok: false,
         };
         // Trainer/player forced weather + freeze in free roam must NOT disable Rain Fix.
         assert!(!site.mission_or_cutscene());
