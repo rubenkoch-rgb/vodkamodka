@@ -557,6 +557,110 @@ unsafe fn scale_categories(t: &Title, asked: u64) -> Option<[[u64; 2]; CATEGORIE
     Some(categories)
 }
 
+/// The most `LARP_STREAM_RAISE` raises the title's stream budgets to, in
+/// percent of its own.
+const RAISE_MOST: u64 = 300;
+
+/// The percent of the title's own stream budgets `LARP_STREAM_RAISE` asks
+/// for: unset, empty, `0` or `off` leave them (100); a number, with or
+/// without `%`, is taken between 100 and [`RAISE_MOST`]. Anything else
+/// leaves them.
+fn raise_percent_for(value: Option<&str>) -> u64 {
+    let Some(v) = value.map(str::trim) else { return 100 };
+    v.trim_end_matches('%').trim().parse::<u64>().map_or(100, |n| n.clamp(100, RAISE_MOST))
+}
+
+/// The title's pool budget raised to `percent` of its own, at most the
+/// arena (hand-outs come from within it, and the elastic budget stops
+/// there too), on 64 KiB; `None` where that is no raise.
+fn raised_pool(own: u64, percent: u64, arena: u64) -> Option<u64> {
+    let pool = ((u128::from(own) * u128::from(percent) / 100) as u64).min(arena) & !0xFFFF;
+    (own != 0 && pool > own).then_some(pool)
+}
+
+/// The title's stream budgets on a card with room (`LARP_STREAM_RAISE`),
+/// and the line that says what the title streams by in every run.
+///
+/// The title's budgets are its console's: the pool's and the ten
+/// categories' (`xmem_set_stream_budgets`), whatever the host's card. A
+/// category over its budget has the title lower the level caps of its
+/// lowest-priority owners (`tex_stream_budget_lower_caps`), so textures
+/// lose levels while the card has room. With `LARP_STREAM_RAISE=<percent>`
+/// the pool's budget and every category's are raised in one ratio, the
+/// reverse of [`lower_categories`], at most to the arena. The elastic
+/// budget then starts from the raised pool ([`elastic_arm`] reads it
+/// after this). Not with `--stream-budget` or the automatic lowering of a
+/// small card, which ask for the opposite.
+///
+/// Called from [`open`], where the title's init is paused before any
+/// hand-out.
+fn raise_budgets(arena: u64) {
+    let t = title();
+    // SAFETY: the title's pool budget and its ten category budgets, eight
+    // bytes each in its mapped image; init is paused in the pager's open.
+    let own = unsafe { (t.budget as *const u64).read_volatile() };
+    let categories: [u64; CATEGORIES] =
+        std::array::from_fn(|i| unsafe { ((t.categories + i * 8) as *const u64).read_volatile() });
+    let mb = |c: &[u64]| c.iter().map(|b| format!("{:.1}", *b as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
+    let value = std::env::var("LARP_STREAM_RAISE").ok();
+    let percent = raise_percent_for(value.as_deref());
+    // What [`lower_categories`] went by: a target of its own rules out a raise.
+    let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
+    let process = crate::cardmem::figures().map_or(0, |f| f.budget);
+    let nvidia_wine = physical != 0 && crate::host::on_wine() && larp_shader::emit::host_nvidia();
+    let lowered = auto_category_target(ASKED.load(Relaxed) & !0xFFFF, process, physical, nvidia_wine) != 0;
+    // SAFETY: as above, and writable; nothing reads them before a hand-out.
+    let raised = if lowered { None } else { unsafe { scale_budgets_up(t, percent, arena) } };
+    match raised {
+        Some((pool, to)) => tracing::info!(
+            console = crate::console::current().name(),
+            "streamed memory: the title's pool budget raised from {} MB to {} MB of an arena of {} MB \
+             (LARP_STREAM_RAISE={percent}), category budgets from {} MB to {} MB",
+            own >> 20,
+            pool >> 20,
+            arena >> 20,
+            mb(&categories),
+            mb(&to)
+        ),
+        None => tracing::info!(
+            console = crate::console::current().name(),
+            asked_percent = percent,
+            lowered,
+            "streamed memory: the title's own pool budget {} MB in an arena of {} MB, category budgets {} MB \
+             (LARP_STREAM_RAISE=<percent> raises them on a card with room)",
+            own >> 20,
+            arena >> 20,
+            mb(&categories)
+        ),
+    }
+}
+
+/// Raises the pool's budget and every category's to `percent` of the
+/// title's own, the pool at most to `arena`, the categories in the pool's
+/// ratio. Returns the new pool budget and categories, or `None` for no
+/// raise (nothing written).
+///
+/// # Safety
+/// The title's counters and category array are live and writable, and no
+/// streaming worker uses them yet.
+unsafe fn scale_budgets_up(t: &Title, percent: u64, arena: u64) -> Option<(u64, [u64; CATEGORIES])> {
+    // SAFETY: the caller provides the native total pool counter.
+    let own = unsafe { (t.budget as *const u64).read_volatile() };
+    let pool = raised_pool(own, percent, arena)?;
+    let mut to = [0u64; CATEGORIES];
+    for (i, c) in to.iter_mut().enumerate() {
+        let at = (t.categories + i * 8) as *mut u64;
+        // SAFETY: the title's ten budgets, eight bytes each (the caller).
+        unsafe {
+            *c = ((u128::from(at.read_volatile()) * u128::from(pool) / u128::from(own)) as u64) & !0xFFFF;
+            at.write_volatile(*c);
+        }
+    }
+    // SAFETY: the title's pool budget (the caller).
+    unsafe { (t.budget as *mut u64).write_volatile(pool) };
+    Some((pool, to))
+}
+
 /// Whole 64 KiB pages for a non-empty arena reservation that fits `u32` page indices.
 fn arena_pages(len: usize) -> Option<u32> {
     let pages = u32::try_from(len / PAGE).ok()?;
@@ -599,6 +703,7 @@ pub fn open(base: usize, len: usize) {
     }
     drop(lifecycle);
     lower_categories();
+    raise_budgets(pages as u64 * PAGE as u64);
     elastic_arm(pages as u64 * PAGE as u64);
     tracing::debug!(
         base = format_args!("{base:#x}"),
@@ -2269,6 +2374,49 @@ mod tests {
                 assert_eq!(t.budget(), native);
             });
         }
+    }
+
+    #[test]
+    fn stream_raise_is_opt_in_and_bounded() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("100"), Some("50"), Some("x")] {
+            assert_eq!(raise_percent_for(off), 100, "{off:?}");
+        }
+        assert_eq!(raise_percent_for(Some("150")), 150);
+        assert_eq!(raise_percent_for(Some(" 125% ")), 125);
+        assert_eq!(raise_percent_for(Some("1000")), RAISE_MOST);
+        const MIB: u64 = 1 << 20;
+        assert_eq!(raised_pool(6236 * MIB, 100, 8192 * MIB), None);
+        assert_eq!(raised_pool(0, 150, 8192 * MIB), None);
+        assert_eq!(raised_pool(6236 * MIB, 150, 8192 * MIB), Some(8192 * MIB));
+        assert_eq!(raised_pool(3977 * MIB, 150, 8192 * MIB), Some((3977 * MIB * 3 / 2) & !0xFFFF));
+        // An arena no larger than the pool leaves the title's budgets alone.
+        assert_eq!(raised_pool(6236 * MIB, 150, 6236 * MIB), None);
+    }
+
+    #[test]
+    fn stream_raise_scales_the_pool_and_every_category_in_one_ratio() {
+        const MIB: u64 = 1 << 20;
+        with_map_pool(3977 * MIB, 1, |t, _| {
+            let original = [1029, 96, 100, 80, 100, 16, 8, 16, 1, 0].map(|mb| mb * MIB);
+            let mut categories = original;
+            let title = Title { categories: (&raw mut categories) as usize, ..*t.0 };
+            // SAFETY: isolated live counters and category array, no workers.
+            assert_eq!(unsafe { scale_budgets_up(&title, 100, 8192 * MIB) }, None);
+            assert_eq!(categories, original);
+            assert_eq!(t.budget(), 3977 * MIB);
+            // SAFETY: as above.
+            let (pool, to) = unsafe { scale_budgets_up(&title, 200, 8192 * MIB) }.unwrap();
+            assert_eq!(pool, 7954 * MIB);
+            assert_eq!(t.budget(), pool);
+            assert_eq!(to, categories);
+            assert_eq!(categories, original.map(|b| b * 2));
+            // Capped by the arena: the categories follow the pool's ratio.
+            // SAFETY: as above.
+            let (pool, _) = unsafe { scale_budgets_up(&title, 300, 8192 * MIB) }.unwrap();
+            assert_eq!(pool, 8192 * MIB);
+            assert_eq!(categories[0], ((u128::from(2058 * MIB) * 8192 / 7954) as u64) & !0xFFFF);
+            assert_eq!(categories[9], 0);
+        });
     }
 
     #[test]
