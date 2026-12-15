@@ -666,6 +666,88 @@ pub(super) fn judge_read(address: usize) {
     }
 }
 
+// ----- Late reads (release builds) -----
+
+/// `LARP_EXPOSURE_READ_WAIT=1`: a read Map of a small target (the exposure
+/// value targets: a buffer of [`SMALL`] bytes or less) whose copy sent two
+/// frames back or more is not yet seen run waits for it, up to
+/// [`READ_WAIT_MOST`]. Off by default; the counts are kept either way.
+static READ_WAIT: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("LARP_EXPOSURE_READ_WAIT").is_ok_and(|v| v.trim() == "1"));
+
+/// The most a read Map waits for a late copy.
+const READ_WAIT_MOST: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// The largest buffer counted as a small (exposure) target.
+const SMALL: u64 = 1024;
+
+/// Reads of small targets, of them late; reads of the rest, of them late;
+/// waits that saw the copy run, waits that gave up.
+static LATE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Whether the oldest copy still in the air was sent two frames or more
+/// before `frame` (the title then reads an older write).
+fn late(k: &Kept, frame: u64) -> bool {
+    k.in_air.lock().unwrap_or_else(|e| e.into_inner()).front().is_some_and(|&sent| frame >= sent + 2)
+}
+
+/// The title reads the buffer at `address` through a read Map: counted as
+/// late or not and, for a small target with `LARP_EXPOSURE_READ_WAIT=1`,
+/// waited for. The counts are said every 5 s.
+pub(super) fn note_read(address: usize) {
+    if address == 0 {
+        return;
+    }
+    let Some(k) = kept().by_data.get(&address).cloned() else { return };
+    let frame = crate::frame::current();
+    let small = k.size <= SMALL;
+    let at = if small { 0 } else { 2 };
+    LATE[at].fetch_add(1, Relaxed);
+    if late(&k, frame) {
+        LATE[at + 1].fetch_add(1, Relaxed);
+        if small && *READ_WAIT {
+            let start = std::time::Instant::now();
+            loop {
+                if !late(&k, frame) {
+                    LATE[4].fetch_add(1, Relaxed);
+                    break;
+                }
+                if start.elapsed() >= READ_WAIT_MOST {
+                    LATE[5].fetch_add(1, Relaxed);
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        }
+    }
+    say_late();
+}
+
+/// Every 5 s: the late-read counts since the last line.
+fn say_late() {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let now = std::time::Instant::now();
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        match *last {
+            Some(t) if now.duration_since(t).as_secs() < 5 => return,
+            _ => *last = Some(now),
+        }
+    }
+    let n: [u64; 6] = std::array::from_fn(|i| LATE[i].swap(0, Relaxed));
+    tracing::info!(
+        small_reads = n[0],
+        small_late = n[1],
+        other_reads = n[2],
+        other_late = n[3],
+        waited_ran = n[4],
+        waited_gave_up = n[5],
+        wait = *READ_WAIT,
+        "read Maps since the last line: late ones read while the copy sent two frames back or more was not yet \
+         seen run (the title then reads an older value; small = the exposure targets)"
+    );
+}
+
 // ----- The report -----
 
 /// The frame lines (diagnostics; `super::report`).

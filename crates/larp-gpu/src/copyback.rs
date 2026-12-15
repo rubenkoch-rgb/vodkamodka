@@ -193,6 +193,7 @@ pub(crate) fn mapped(
     match buffers::texture_buffer(resource as usize, buffers::Case::ReadMap) {
         Ok(address) => {
             add(MAP_BUFFER, 1);
+            buffers::note_read(address);
             #[cfg(feature = "diagnostics")]
             buffers::judge_read(address);
             Some(address as *mut u8)
