@@ -92,6 +92,9 @@ fn live() -> std::sync::MutexGuard<'static, BTreeMap<usize, usize>> {
 /// The allocator object `allocator` handed out `[at, at + len)`: its pages
 /// are committed before the caller has the address.
 pub fn allocated(allocator: usize, at: usize, len: usize) {
+    if at == 0 && allocator != 0 && allocator == ALLOCATOR.load(Relaxed) {
+        no_room(allocator, len);
+    }
     if at == 0 || allocator != ALLOCATOR.load(Relaxed) || !in_range(at) {
         return;
     }
@@ -113,6 +116,39 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
     }
     let now = COUNTS[0].fetch_add((to - from) as u64, Relaxed) + (to - from) as u64;
     COUNTS[1].fetch_max(now, Relaxed);
+}
+
+/// The heap's allocator found no free range of `len` bytes: through
+/// `xmem_allocator_alloc_or_break` that stops the title at a break
+/// (0x80000003), which the crash report names by an offset alone. Said
+/// with the heap's own figures (`larp_game::hooks::Capacities`: +88 handed
+/// out, +48 the size, +128 the largest allocation), so a stop after a
+/// change of a quality option that makes the title's targets again (its
+/// frame reset: VODKA #931, Reflection Quality set to Ultra during play)
+/// can be told from any other break.
+fn no_room(allocator: usize, len: usize) {
+    // SAFETY: the title's static allocator object named by the build's
+    // table ([`arm`]); three aligned u64 fields read as figures for a line.
+    let [used, size, largest] = [88, 48, 128].map(|at| unsafe { ((allocator + at) as *const u64).read_volatile() });
+    // Every one of the first eight, then each time the count doubles: a
+    // caller that goes on without the range may ask again every frame.
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let n = SAID.fetch_add(1, Relaxed) + 1;
+    if n > 8 && !n.is_power_of_two() {
+        return;
+    }
+    let live = live().len();
+    tracing::error!(
+        n,
+        len,
+        used_mb = used >> 20,
+        size_mb = size >> 20,
+        free_mb = size.saturating_sub(used) >> 20,
+        largest_mb = largest >> 20,
+        live,
+        "write-combined heap: no free range for an allocation; a caller that cannot do without it stops the title \
+         at a break (0x80000003)"
+    );
 }
 
 /// The allocator object `allocator` is about to free the allocation at
