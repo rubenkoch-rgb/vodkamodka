@@ -1055,6 +1055,14 @@ impl LeanStages {
     }
 }
 
+/// The root-budget retry of [`HostPipeline::build`]: with the root signature
+/// over 64 DWORDs (`over_budget`) under `lean`, the stages to build lean
+/// next, or `None` when no stage has promotions left to give up.
+fn root_budget_retry(lean: LeanStages, promoted: &[bool], mesh: bool, over_budget: bool) -> Option<LeanStages> {
+    let reducible = promoted.iter().enumerate().any(|(i, &p)| p && !lean.of(i));
+    (over_budget && reducible).then(|| lean.next(promoted, mesh))
+}
+
 /// Retry only an invalid layout that still has promotions to remove.
 /// A lean build cannot take this path again.
 fn retry_lean(can_reduce: bool, error: &windows::core::Error) -> bool {
@@ -1665,13 +1673,13 @@ impl HostPipeline {
         if root_dwords > larp_shader::emit::ROOT_SIGNATURE_DWORDS
             && can_reduce
             && larp_shader::emit::root_budget_guard()
-        {
             // Give up promotions one stage at a time before all of them.
-            let promoted: Vec<bool> = stages
+            && let promoted = stages
                 .iter()
                 .map(|&(s, _, q)| translation(s, q, fallback, false).is_some_and(|t| t.host.has_promotions()))
-                .collect();
-            let next = lean.next(&promoted, mesh.is_some());
+                .collect::<Vec<bool>>()
+            && let Some(next) = root_budget_retry(lean, &promoted, mesh.is_some(), true)
+        {
             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 tracing::warn!(
@@ -2519,6 +2527,46 @@ mod tests {
         assert_eq!(LeanStages::NONE.next(&[true], false), LeanStages::ALL);
         assert!(vs.of(0) && !vs.of(1) && !ps.of(0) && ps.of(1));
         assert!(LeanStages::ALL.of(2) && !LeanStages::NONE.any());
+    }
+
+    /// The retry chain `build` follows through `root_budget_retry`, with
+    /// `dwords` standing in for the root signature each build would make.
+    fn root_budget_chain(promoted: &[bool], mesh: bool, dwords: impl Fn(LeanStages) -> u32) -> Vec<LeanStages> {
+        let mut lean = LeanStages::NONE;
+        let mut tried = vec![lean];
+        while let Some(next) =
+            root_budget_retry(lean, promoted, mesh, dwords(lean) > larp_shader::emit::ROOT_SIGNATURE_DWORDS)
+        {
+            assert!(tried.len() < 8, "root budget retries must end: {tried:?}");
+            lean = next;
+            tried.push(lean);
+        }
+        tried
+    }
+
+    #[test]
+    fn root_budget_retry_stops_at_the_first_stage_set_that_fits() {
+        let max = larp_shader::emit::ROOT_SIGNATURE_DWORDS;
+        let (none, vs, ps, all) = (LeanStages::NONE, LeanStages(1), LeanStages(2), LeanStages::ALL);
+        // Each lean stage saves 2 DWORDs; the pipeline starts 2 over.
+        let cost = |l: LeanStages| max + 2 - 2 * (l.of(0) as u32) - 2 * (l.of(1) as u32);
+        // #2674: a mixed pipeline (only the vertex stage lean) is what fits.
+        assert_eq!(root_budget_chain(&[true, true], false, cost), [none, vs]);
+        // Losing the vertex stage's promotions is not enough: then the pixel's alone.
+        let pixel_heavy = |l: LeanStages| max + 3 - (l.of(0) as u32) - 4 * (l.of(1) as u32);
+        assert_eq!(root_budget_chain(&[true, true], false, pixel_heavy), [none, vs, ps]);
+        // Neither alone fits: every stage.
+        let both = |l: LeanStages| max + 3 - 2 * (l.of(0) as u32) - 2 * (l.of(1) as u32);
+        assert_eq!(root_budget_chain(&[true, true], false, both), [none, vs, ps, all]);
+        // Still over with everything lean: no further retry.
+        assert_eq!(root_budget_chain(&[true, true], false, |_| max + 9), [none, vs, ps, all]);
+        // Only the pixel stage has promotions: it alone, nothing left after it.
+        // Mesh pipelines: every stage at once, as before.
+        assert_eq!(root_budget_chain(&[false, true], false, |_| max + 9), [none, ps]);
+        assert_eq!(root_budget_chain(&[true, true], true, |_| max + 9), [none, all]);
+        // Within budget, or nothing promoted: built as is.
+        assert_eq!(root_budget_chain(&[true, true], false, |_| max), [none]);
+        assert_eq!(root_budget_chain(&[false, false], false, |_| max + 9), [none]);
     }
 
     #[test]
