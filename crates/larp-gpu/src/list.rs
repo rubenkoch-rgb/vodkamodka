@@ -1348,6 +1348,7 @@ fn unlike(dst: This, src: This) -> bool {
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let _zone = larp_tracy::zone_fine!("list: copy resource");
+    use windows::core::Interface;
     let Some(list) = recording_host(this) else {
         return;
     };
@@ -1355,7 +1356,9 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         crate::resource::host_resource(dst),
         crate::resource::host_resource(src),
     ) {
-        if unlike(dst, src) {
+        // A copy of a resource onto itself is not one D3D12 takes (ported from
+        // `larpcity/larp#6533`, GPL-3.0-or-later).
+        if to.as_raw() == from.as_raw() || unlike(dst, src) {
             return;
         }
         // A source the title fills holds what its statements put there
@@ -1394,6 +1397,42 @@ pub(crate) struct CopyLocation {
     resource: This,
     kind: u32,
     footprint: crate::resource::PlacedFootprint,
+}
+
+/// The subresource index of a copy location of type 0
+/// (`D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX`), the union's first dword.
+/// Ported from `larpcity/larp#6533` (GPL-3.0-or-later).
+fn copy_location_subresource(location: &CopyLocation) -> Option<u32> {
+    (location.kind == 0).then_some(location.footprint.offset as u32)
+}
+
+/// Whether a copy from `src_subresource` (`source_box`) to `dst_subresource` at
+/// `(x, y, z)` of the same texture is one D3D12 does not take, and is left out: the
+/// whole subresource onto itself (`None`), an empty box, or a box overlapping where it
+/// goes in the same subresource. Ported from `larpcity/larp#6533` (GPL-3.0-or-later).
+fn same_subresource_copy_conflicts(
+    dst_subresource: u32,
+    src_subresource: u32,
+    x: u32,
+    y: u32,
+    z: u32,
+    source_box: Option<[u32; 6]>,
+) -> bool {
+    if dst_subresource != src_subresource {
+        return false;
+    }
+    let Some([left, top, front, right, bottom, back]) = source_box else {
+        return true;
+    };
+    if left >= right || top >= bottom || front >= back {
+        return true;
+    }
+    let overlaps_1d = |src_min: u32, src_max: u32, dst_min: u32| -> bool {
+        let extent = u64::from(src_max - src_min);
+        let dst_max = u64::from(dst_min) + extent;
+        u64::from(src_min) < dst_max && u64::from(dst_min) < u64::from(src_max)
+    };
+    overlaps_1d(left, right, x) && overlaps_1d(top, bottom, y) && overlaps_1d(front, back, z)
 }
 
 /// Texture to texture on the GPU; buffer to texture through an upload
@@ -1497,6 +1536,15 @@ extern "system" fn copy_texture_region(
         let Some(texture) = crate::resource::host_resource(src.resource) else {
             return;
         };
+        if to.as_raw() == texture.as_raw()
+            && let (Some(dst_sub), Some(src_sub)) = (copy_location_subresource(&dst), copy_location_subresource(&src))
+        {
+            // SAFETY: `source_box`, when not null, is the title's readable `D3D12_BOX`.
+            let src_box = unsafe { source_box.as_ref() }.copied();
+            if same_subresource_copy_conflicts(dst_sub, src_sub, x, y, z, src_box) {
+                return;
+            }
+        }
         #[cfg(feature = "diagnostics")]
         if crate::texture::title_written(texture) {
             crate::texture::used(src.resource);
@@ -1531,7 +1579,12 @@ extern "system" fn copy_texture_region(
             None => list.note_op(text),
         }
     }
-    const _: () = assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
+    const _: () = {
+        assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
+        assert!(std::mem::offset_of!(CopyLocation, footprint) == std::mem::offset_of!(D3D12_TEXTURE_COPY_LOCATION, Anonymous));
+        assert!(std::mem::offset_of!(crate::resource::PlacedFootprint, offset) == 0);
+        assert!(size_of::<[u32; 6]>() == size_of::<D3D12_BOX>());
+    };
     list.note_gpu_work();
     list.bump_indirect_epoch();
     // SAFETY: an open list; both locations in the host's layout, naming
@@ -1906,6 +1959,14 @@ extern "system" fn clear_rtv(
     }
 }
 
+/// The depth (1) and stencil (2) bits of `ClearDepthStencilView`'s flags; `None` when
+/// neither is set, a call D3D12 does not take (and that clears nothing).
+/// Ported from `larpcity/larp#6533` (GPL-3.0-or-later).
+fn dsv_clear_flags(flags: u32) -> Option<i32> {
+    let clear = (flags & 3) as i32;
+    (clear != 0).then_some(clear)
+}
+
 /// `ClearDepthStencilView(handle, flags, depth, stencil, count, rects)`;
 /// flags: 1 depth, 2 stencil.
 extern "system" fn clear_dsv(
@@ -1919,6 +1980,9 @@ extern "system" fn clear_dsv(
 ) {
     let _zone = larp_tracy::zone_fine!("list: clear");
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
+    let Some(clear_flags) = dsv_clear_flags(flags) else {
+        return;
+    };
     let (Some(list), Some(record)) = (recording_host(this), crate::descriptor::dsv_record(handle))
     else {
         return;
@@ -1957,7 +2021,7 @@ extern "system" fn clear_dsv(
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         list.list
-            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
+            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(clear_flags), depth, stencil, rects)
     };
 }
 
@@ -2109,6 +2173,17 @@ extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
     }
 }
 
+/// Whether `count` results of `elem_bytes` each fit `size` bytes from `offset`, an offset
+/// `ResolveQueryData` takes (8-byte aligned), with no overflow.
+/// Ported from `larpcity/larp#6533` (GPL-3.0-or-later).
+fn resolve_range_fits(offset: u64, count: u64, elem_bytes: u64, size: u64) -> bool {
+    offset.is_multiple_of(8)
+        && count
+            .checked_mul(elem_bytes)
+            .and_then(|total| offset.checked_add(total))
+            .is_some_and(|end| end <= size)
+}
+
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)`: writes
 /// each query's result into the buffer once the list has run. Occlusion
 /// counts (0) of an occlusion heap are the answers the host counted
@@ -2121,6 +2196,9 @@ extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
 /// run on the host GPU; their results are plausible values, not measured
 /// ones (time spans come out as the submission's length). The title
 /// resolves none of them.
+///
+/// The destination offset must be 8-byte aligned and the results fit the buffer
+/// ([`resolve_range_fits`]).
 extern "system" fn resolve_queries(
     this: This,
     heap: This,
@@ -2136,7 +2214,7 @@ extern "system" fn resolve_queries(
         return;
     };
     if let Some((answers, at)) = crate::query::resolved(heap, kind, first, count) {
-        if offset + at.len() as u64 * 8 > size {
+        if !resolve_range_fits(offset, at.len() as u64, 8, size) {
             return;
         }
         if let Some(list) = recording_host(this) {
@@ -2156,7 +2234,7 @@ extern "system" fn resolve_queries(
         PIPELINE_STATISTICS => (Written::Value(0), 88),
         _ => (Written::Value(0), 16),
     };
-    if offset + u64::from(count) * bytes > size {
+    if !resolve_range_fits(offset, u64::from(count), bytes, size) {
         return;
     }
     for i in 0..u64::from(count) {
@@ -3228,3 +3306,66 @@ pub(crate) fn submitted_as(this: This) -> This {
 
 #[cfg(test)]
 mod wait_tests;
+
+/// Ported from `larpcity/larp#6533` (GPL-3.0-or-later).
+#[cfg(test)]
+mod spec_guard_tests {
+    use super::{dsv_clear_flags, resolve_range_fits, same_subresource_copy_conflicts};
+
+    #[test]
+    fn same_subresource_copy_conflicts_enforces_subresource_and_box_overlap() {
+        assert!(!same_subresource_copy_conflicts(1, 0, 0, 0, 0, None));
+        assert!(!same_subresource_copy_conflicts(1, 0, 0, 0, 0, Some([0, 0, 0, 64, 64, 1])));
+
+        assert!(same_subresource_copy_conflicts(0, 0, 0, 0, 0, None));
+        assert!(same_subresource_copy_conflicts(0, 0, 64, 0, 0, None));
+        assert!(same_subresource_copy_conflicts(0, 0, 64, 0, 0, Some([0, 0, 0, 0, 16, 1])));
+        assert!(same_subresource_copy_conflicts(0, 0, 64, 0, 0, Some([8, 0, 0, 4, 16, 1])));
+        assert!(same_subresource_copy_conflicts(0, 0, 0, 64, 0, Some([0, 16, 0, 16, 16, 1])));
+        assert!(same_subresource_copy_conflicts(0, 0, 0, 0, 1, Some([0, 0, 2, 16, 16, 1])));
+
+        assert!(!same_subresource_copy_conflicts(0, 0, 64, 0, 0, Some([0, 0, 0, 64, 64, 1])));
+        assert!(!same_subresource_copy_conflicts(0, 0, 0, 64, 0, Some([0, 0, 0, 64, 64, 1])));
+        assert!(!same_subresource_copy_conflicts(0, 0, 0, 0, 1, Some([0, 0, 0, 64, 64, 1])));
+        assert!(!same_subresource_copy_conflicts(0, 0, 0, 0, 0, Some([64, 0, 0, 128, 64, 1])));
+
+        assert!(same_subresource_copy_conflicts(0, 0, 0, 0, 0, Some([0, 0, 0, 64, 64, 1])));
+        assert!(same_subresource_copy_conflicts(0, 0, 32, 32, 0, Some([0, 0, 0, 64, 64, 1])));
+        assert!(same_subresource_copy_conflicts(0, 0, 0, 0, 0, Some([32, 32, 0, 96, 96, 1])));
+
+        assert!(!same_subresource_copy_conflicts(0, 0, u32::MAX - 2, 0, 0, Some([0, 0, 0, 8, 1, 1])));
+        assert!(same_subresource_copy_conflicts(
+            0,
+            0,
+            u32::MAX - 4,
+            0,
+            0,
+            Some([u32::MAX - 8, 0, 0, u32::MAX, 1, 1]),
+        ));
+    }
+
+    #[test]
+    fn dsv_clear_flags_rejects_zero_and_keeps_depth_stencil_bits() {
+        assert_eq!(dsv_clear_flags(0), None);
+        assert_eq!(dsv_clear_flags(0x8000_0000), None);
+        assert_eq!(dsv_clear_flags(0xFFFF_FFFC), None);
+        assert_eq!(dsv_clear_flags(1), Some(1));
+        assert_eq!(dsv_clear_flags(2), Some(2));
+        assert_eq!(dsv_clear_flags(3), Some(3));
+        assert_eq!(dsv_clear_flags(0xFFFF_FFFF), Some(3));
+    }
+
+    #[test]
+    fn resolve_range_fits_rejects_unaligned_overflow_and_out_of_bounds() {
+        assert!(resolve_range_fits(0, 4, 8, 32));
+        assert!(resolve_range_fits(16, 2, 8, 32));
+        assert!(resolve_range_fits(0, 1, 88, 88));
+        assert!(resolve_range_fits(8, 0, 8, 8));
+        assert!(!resolve_range_fits(4, 1, 8, 32));
+        assert!(!resolve_range_fits(1, 1, 8, 32));
+        assert!(!resolve_range_fits(7, 1, 8, 32));
+        assert!(!resolve_range_fits(24, 2, 8, 32));
+        assert!(!resolve_range_fits(u64::MAX - 7, 1, 8, u64::MAX));
+        assert!(!resolve_range_fits(0, u64::MAX, 88, u64::MAX));
+    }
+}
