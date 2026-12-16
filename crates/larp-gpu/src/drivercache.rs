@@ -164,6 +164,11 @@ pub(crate) fn start() {
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
         let value = std::env::var("LARP_DRIVER_CACHE_TRIM").ok();
+        // The trimmer knows NVIDIA's cache files only (`is_driver_cache`): on another
+        // card every look found nothing, so unasked it does not start there.
+        if value.is_none() && !larp_shader::emit::host_nvidia() {
+            return;
+        }
         let Some(schedule) = Schedule::parse(value.as_deref()) else {
             return;
         };

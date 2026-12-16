@@ -20,7 +20,8 @@ fn requested_level(value: &str) -> u32 {
 pub(crate) fn anisotropy() -> u32 {
     static LEVEL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *LEVEL.get_or_init(|| {
-        let level = requested_level(&std::env::var("LARP_ANISOTROPY").unwrap_or_default());
+        // Fixed on this fork: 16x unless asked otherwise (`LARP_ANISOTROPY=0` turns it off).
+        let level = requested_level(&std::env::var("LARP_ANISOTROPY").unwrap_or_else(|_| "16".to_owned()));
         if level != 0 {
             tracing::info!(level, "LARP_ANISOTROPY: enabled for wrapping, mip-filtered textures");
         }

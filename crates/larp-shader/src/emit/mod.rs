@@ -799,7 +799,8 @@ impl KillsGoOn {
     /// What the translation cache keys: nothing when no program is taken.
     fn key(&self, default: bool) -> Option<String> {
         match self {
-            KillsGoOn::ByHost => default.then(|| "all".to_owned()),
+            // Not "all": unset leaves the Radeon exclusions out (`takes`), `all` does not.
+            KillsGoOn::ByHost => default.then(|| "rdna-exclusions".to_owned()),
             KillsGoOn::RdnaExclusions => default.then(|| "rdna-exclusions".to_owned()),
             KillsGoOn::None => None,
             KillsGoOn::All => Some("all".to_owned()),
@@ -1992,7 +1993,7 @@ mod kills_go_on_tests {
             assert!(unread.is_empty(), "{unset:?}");
             assert!(kills_go_on_takes(&asked, true, true, SAFE), "{unset:?}");
             assert!(!kills_go_on_takes(&asked, true, true, A) && !kills_go_on_takes(&asked, true, true, B), "{unset:?}");
-            assert_eq!(asked.key(true).as_deref(), Some("all"), "{unset:?}");
+            assert_eq!(asked.key(true).as_deref(), Some("rdna-exclusions"), "{unset:?}");
         }
         for off in ["0", "off", " NONE ", "false", "no"] {
             let (asked, unread) = read_kills_go_on(Some(off));
@@ -2027,7 +2028,7 @@ mod kills_go_on_tests {
         for value in [None, Some("all"), Some("0"), Some("c10e7d95d8266d2a"), Some("of")] {
             assert_eq!(key(false, value, true), None, "{value:?}");
         }
-        assert_eq!(key(true, None, true).as_deref(), Some("all"));
+        assert_eq!(key(true, None, true).as_deref(), Some("rdna-exclusions"));
         assert_eq!(key(true, Some("all"), true).as_deref(), Some("all"));
         assert_eq!(key(true, Some("0"), true), None);
         let list = key(true, Some("c10e7d95d8266d2a,0x43FC2AF1F70920F1"), true);

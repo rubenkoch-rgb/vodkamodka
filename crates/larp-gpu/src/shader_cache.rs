@@ -391,8 +391,10 @@ fn variant_id(variant: Variant) -> &'static str {
     match variant {
         Variant::Base => "shader.dxil",
         Variant::Quad => "shader-quad-mask.dxil",
-        Variant::BaseUnpromoted => "shader-replace-base.dxil",
-        Variant::QuadUnpromoted => "shader-quad-mask-lean.dxil",
+        // The 0.7.1 translator promotes nothing, so an unpromoted translation is the plain
+        // one: one name, and what `prepare-shaders` stored is found by the game.
+        Variant::BaseUnpromoted => "shader.dxil",
+        Variant::QuadUnpromoted => "shader-quad-mask.dxil",
     }
 }
 
