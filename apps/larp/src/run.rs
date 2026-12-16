@@ -292,6 +292,10 @@ pub fn run(
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
+    // The water disturbers' order against their rotation (LARP_WATER_DISTURBER_ORDER,
+    // build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::water_order::install(&hash, image.base(), image.info().size_of_image as usize) };
     larp_hle::mouselook::install_for(&hash, image.base());
     larp_hle::vehicle::install_for(&hash, image.base());
     // Waking the title's job workers at its main thread's task-graph joins
@@ -320,6 +324,7 @@ pub fn run(
     crate::hooks::aim_vignette(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     crate::weather::install(&hash, image.base());
+    crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::mip_counts(&hash, image.base());
     #[cfg(feature = "diagnostics")]

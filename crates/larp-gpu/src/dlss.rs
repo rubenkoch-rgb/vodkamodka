@@ -241,12 +241,20 @@ pub fn live() -> bool {
     NOT_USED.get().is_none() && RESET_REQUEST.load(Relaxed) != 0 && RENDER_THREAD.load(Relaxed)
 }
 
+fn unavailable(asked: u32, why: &str, missing: &[OnceLock<String>]) -> String {
+    let detail = asked.checked_sub(1).and_then(|i| missing.get(i as usize)).and_then(OnceLock::get);
+    match detail {
+        Some(error) => format!("Not there: {why}. {}: {error}.", name(asked)),
+        None => format!("Not there: {why}."),
+    }
+}
+
 /// For the settings menu: how the upscaler stands against what was asked
 /// for: which answers (and FSR's version), why one asked is not there, or
 /// when what is asked is taken; empty with nothing to say.
 pub fn status() -> String {
     if let Some(why) = NOT_USED.get() {
-        return format!("Not there: {why}.");
+        return unavailable(ASKED_UPSCALER.load(Relaxed), why, &MISSING);
     }
     let mut said = Vec::new();
     let asked = ASKED_UPSCALER.load(Relaxed);
@@ -384,11 +392,23 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
     render
 }
 
+/// The unit the scaled render size is rounded to: the 16 x 16 tile, or with
+/// `LARP_RENDER_GRID=32` whole 32 x 32 blocks (3440x1440 Quality is then
+/// 2304x960 instead of 2288x960, whose width is 71.5 blocks; VODKA #3022
+/// reports speckle where the render size is not a multiple of 32). Read once.
+fn render_grid() -> i32 {
+    static UNIT: OnceLock<i32> = OnceLock::new();
+    *UNIT.get_or_init(|| match std::env::var("LARP_RENDER_GRID").ok().as_deref().map(str::trim) {
+        Some("32") => 32,
+        _ => GRID,
+    })
+}
+
 fn scaled_size(width: i32, height: i32, scale: f32, backend: u32) -> (i32, i32) {
     // Scaled render targets must agree with the number of full 16x16 tiles.
     // For example, 3440x1440 Balanced rounded to 1995x835 in 0.6.2 (#807).
     // Native DLAA uses the output rectangle itself, including 1080-line modes.
-    let unit = if backend == DLSS && scale == 1.0 { 1 } else { GRID };
+    let unit = if backend == DLSS && scale == 1.0 { 1 } else { render_grid() };
     let side = |output: i32| {
         let lines = (f64::from(output) * f64::from(scale) / f64::from(unit)).round() as i32;
         lines.min(output / unit).max(1) * unit
@@ -2104,6 +2124,19 @@ mod tests {
         Console, DLSS, FSR, OWN, QUALITY, XESS, feature_request, scaled_size, native_allowed, perf_quality,
         resolved_scale, sanitize_pre_exposure,
     };
+
+    #[test]
+    fn unavailable_reports_only_the_selected_runtime_error() {
+        use super::{DEFAULT, OnceLock, unavailable};
+        let errors = ["ngx", "ffx", "intel"].map(|s| OnceLock::from(s.to_owned()));
+        for (backend, detail) in [(DLSS, "DLSS: ngx"), (FSR, "FSR: ffx"), (XESS, "XeSS: intel")] {
+            assert_eq!(unavailable(backend, "none", &errors), format!("Not there: none. {detail}."));
+        }
+        for backend in [DEFAULT, OWN, 4] {
+            assert_eq!(unavailable(backend, "none", &errors), "Not there: none.");
+        }
+        assert_eq!(unavailable(DLSS, "no hooks", &[OnceLock::new()]), "Not there: no hooks.");
+    }
 
     #[test]
     fn frame_history_forwards_the_evaluated_reset_across_gaps_and_switches() {

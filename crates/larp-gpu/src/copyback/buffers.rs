@@ -73,6 +73,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::host::HostList;
 use crate::resource::HostTexture;
+use super::{Back, UNSENT};
 
 macro_rules! once {
     ($($arg:tt)*) => {{
@@ -212,7 +213,6 @@ struct Kepts {
     by_resource: HashMap<usize, Arc<Kept>>,
     /// By the buffer's mapped address: what the check finds a reader's
     /// pointer in.
-    #[cfg(feature = "diagnostics")]
     by_data: HashMap<usize, Arc<Kept>>,
     /// Asked for with a host copy already made (a write sent before the
     /// ask), or owed a copy that no list could take: copied once behind
@@ -402,7 +402,6 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
             return Ok(data);
         }
         kepts.by_resource.insert(resource, k.clone());
-        #[cfg(feature = "diagnostics")]
         kepts.by_data.insert(data, k.clone());
         if before.is_some() {
             kepts.first.push((k.clone(), copy));
@@ -431,7 +430,6 @@ pub(crate) fn forget(resource: usize) {
         let Some(k) = kepts.by_resource.remove(&resource) else {
             return;
         };
-        #[cfg(feature = "diagnostics")]
         kepts.by_data.remove(&k.data);
         kepts.first.retain(|(f, _)| !Arc::ptr_eq(f, &k));
         k
@@ -455,8 +453,8 @@ fn copies_written<T>(writes: &[usize], buffered: &HashMap<usize, T>, owed: bool)
 /// The buffers to copy behind a submission of `runs`: of each texture the
 /// runs' lists moved into a write state, and each asked for since the last
 /// submission with a host copy already made.
-pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> {
-    let mut work: Vec<(Arc<Kept>, Arc<HostTexture>)> = Vec::new();
+pub(super) fn written(runs: &[&HostList]) -> Vec<Back> {
+    let mut work: Vec<Back> = Vec::new();
     let any_first = {
         let kepts = kept();
         if kepts.by_resource.is_empty() {
@@ -465,9 +463,9 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
         for run in runs {
             for (resource, copy) in run.wrote() {
                 if let Some(k) = kepts.by_resource.get(&resource)
-                    && !work.iter().any(|(w, _)| Arc::ptr_eq(w, k))
+                    && !work.iter().any(|Back(w, _, _)| Arc::ptr_eq(w, k))
                 {
-                    work.push((k.clone(), copy));
+                    work.push(Back(k.clone(), copy, UNSENT));
                 }
             }
         }
@@ -475,9 +473,9 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
     };
     if any_first {
         let mut first = std::mem::take(&mut kept_mut().first);
-        first.retain(|(f, _)| !work.iter().any(|(w, _)| Arc::ptr_eq(w, f)));
+        first.retain(|(f, _)| !work.iter().any(|Back(w, _, _)| Arc::ptr_eq(w, f)));
         add(FIRST_COPIES, first.len() as u64);
-        work.extend(first);
+        work.extend(first.into_iter().map(|(k, copy)| Back(k, copy, UNSENT)));
     }
     work
 }
@@ -485,8 +483,8 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
 /// Records the copies of `work` ([`written`]) into `list`: each host
 /// texture's subresource 0 into its buffer. The textures are in the copy
 /// source state (`super::behind`'s barriers).
-pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[(Arc<Kept>, Arc<HostTexture>)]) {
-    for (k, copy) in work {
+pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[Back]) {
+    for Back(k, copy, _) in work {
         // SAFETY: an open list; the buffer and the texture are live (the
         // map and the work hold them; a released buffer is retired past
         // this submission).
@@ -507,8 +505,9 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[(Arc<Kept>, Arc<H
 }
 
 /// The copies of `work` were recorded behind a submission sent in `frame`.
-pub(super) fn sent(work: &[(Arc<Kept>, Arc<HostTexture>)], frame: u64) {
-    for (k, _) in work {
+pub(super) fn sent(work: &mut [Back], frame: u64) {
+    for Back(k, _, sent) in work {
+        *sent = frame;
         add(COPIES_BY + k.case as usize, 1);
         add(COPY_BYTES_BY + k.case as usize, k.size);
         k.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(frame);
@@ -517,10 +516,10 @@ pub(super) fn sent(work: &[(Arc<Kept>, Arc<HostTexture>)], frame: u64) {
 
 /// The copies of `work` were not recorded (no list behind): each is owed
 /// behind the next submission, while its texture lives.
-pub(super) fn not_recorded(work: &[(Arc<Kept>, Arc<HostTexture>)]) {
+pub(super) fn not_recorded(work: &[Back]) {
     add(NOT_RECORDED, work.len() as u64);
     let mut kepts = kept_mut();
-    for (k, copy) in work {
+    for Back(k, copy, _) in work {
         if kepts.by_resource.values().any(|live| Arc::ptr_eq(live, k)) && !kepts.first.iter().any(|(f, _)| Arc::ptr_eq(f, k)) {
             kepts.first.push((k.clone(), copy.clone()));
         }
@@ -662,6 +661,88 @@ pub(super) fn judge_read(address: usize) {
     if oldest.is_some_and(|sent| frame >= sent + 2) {
         add(READ_LATE + case, 1);
     }
+}
+
+// ----- Late reads (release builds) -----
+
+/// `LARP_EXPOSURE_READ_WAIT=1`: a read Map of a small target (the exposure
+/// value targets: a buffer of [`SMALL`] bytes or less) whose copy sent two
+/// frames back or more is not yet seen run waits for it, up to
+/// [`READ_WAIT_MOST`]. Off by default; the counts are kept either way.
+static READ_WAIT: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("LARP_EXPOSURE_READ_WAIT").is_ok_and(|v| v.trim() == "1"));
+
+/// The most a read Map waits for a late copy.
+const READ_WAIT_MOST: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// The largest buffer counted as a small (exposure) target.
+const SMALL: u64 = 1024;
+
+/// Reads of small targets, of them late; reads of the rest, of them late;
+/// waits that saw the copy run, waits that gave up.
+static LATE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Whether the oldest copy still in the air was sent two frames or more
+/// before `frame` (the title then reads an older write).
+fn late(k: &Kept, frame: u64) -> bool {
+    k.in_air.lock().unwrap_or_else(|e| e.into_inner()).front().is_some_and(|&sent| frame >= sent + 2)
+}
+
+/// The title reads the buffer at `address` through a read Map: counted as
+/// late or not and, for a small target with `LARP_EXPOSURE_READ_WAIT=1`,
+/// waited for. The counts are said every 5 s.
+pub(super) fn note_read(address: usize) {
+    if address == 0 {
+        return;
+    }
+    let Some(k) = kept().by_data.get(&address).cloned() else { return };
+    let frame = crate::frame::current();
+    let small = k.size <= SMALL;
+    let at = if small { 0 } else { 2 };
+    LATE[at].fetch_add(1, Relaxed);
+    if late(&k, frame) {
+        LATE[at + 1].fetch_add(1, Relaxed);
+        if small && *READ_WAIT {
+            let start = std::time::Instant::now();
+            loop {
+                if !late(&k, frame) {
+                    LATE[4].fetch_add(1, Relaxed);
+                    break;
+                }
+                if start.elapsed() >= READ_WAIT_MOST {
+                    LATE[5].fetch_add(1, Relaxed);
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        }
+    }
+    say_late();
+}
+
+/// Every 5 s: the late-read counts since the last line.
+fn say_late() {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let now = std::time::Instant::now();
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        match *last {
+            Some(t) if now.duration_since(t).as_secs() < 5 => return,
+            _ => *last = Some(now),
+        }
+    }
+    let n: [u64; 6] = std::array::from_fn(|i| LATE[i].swap(0, Relaxed));
+    tracing::info!(
+        small_reads = n[0],
+        small_late = n[1],
+        other_reads = n[2],
+        other_late = n[3],
+        waited_ran = n[4],
+        waited_gave_up = n[5],
+        wait = *READ_WAIT,
+        "read Maps since the last line: late ones read while the copy sent two frames back or more was not yet \
+         seen run (the title then reads an older value; small = the exposure targets)"
+    );
 }
 
 // ----- The report -----

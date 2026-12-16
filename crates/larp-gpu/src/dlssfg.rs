@@ -1504,8 +1504,7 @@ impl Presenting {
     /// pictures are let go and the title's own picture is shown now.
     fn catch_up(&mut self, host: &Host) {
         self.pace_anchor = None;
-        let waiting = std::mem::take(&mut self.waiting);
-        for (_, shown) in waiting {
+        while let Some((_, shown)) = self.waiting.pop_front() {
             match shown {
                 Shown::Generated(_) => {
                     DROPPED.fetch_add(1, Relaxed);
@@ -1803,6 +1802,10 @@ pub(crate) fn present(
     }
     let generator = target.0;
     let amd_path = crate::fsrfg::proxy() && generator == Generator::Fsr;
+    if crate::framewarp::active() {
+        // FSR FG takes no distortion field, and this path records no warp.
+        crate::framewarp::note(crate::framewarp::WarpState::BlockedByFg);
+    }
     let Some(p) = presenting.as_mut() else { return false };
     if p.swap_chain != *swap_chain {
         // A new swap chain: nothing of the old one's is shown on it, and
@@ -1892,6 +1895,16 @@ pub(crate) fn present(
     {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
+            // vodkamodka: where the title's interface is at this present, at info
+            // (a release build logs nothing below it): as planes over the
+            // picture (never generated) or drawn into the picture.
+            tracing::info!(
+                picture = format_args!("{}x{} format {}", size[0], size[1], format.0),
+                window = format_args!("{}x{}", window[0], window[1]),
+                planes_over = over.len(),
+                "frame generation: the first frame with inputs (planes over the picture carry the interface \
+                 past the generation; with none, it needs the colour without the interface)"
+            );
             tracing::debug!(
                 camera = ?inputs.camera,
                 render = format_args!("{}x{}", inputs.render[0], inputs.render[1]),
@@ -2409,6 +2422,15 @@ fn streamline_frame(
     let mut tagged = false;
     let mut warped_for_present: Option<ID3D12Resource> = None;
     let path = crate::framewarp::generation_path(p.field_refused);
+    if crate::framewarp::active() {
+        // Say why no warp is recorded under DLSS-G; a recorded one says its own.
+        use crate::framewarp::{WarpState, note};
+        if hudless.is_some() && stretch {
+            note(WarpState::Stretched);
+        } else if path.is_none() {
+            note(if p.field_refused { WarpState::FieldRefused } else { WarpState::BlockedByFg });
+        }
+    }
     let mut work = crate::framewarp::WarpWork::default();
     let mut field = p.warp_field.take();
     let mut field_recorded = false;
@@ -2518,6 +2540,7 @@ fn streamline_frame(
     }
     if field_failed || (field_recorded && !tagged) {
         p.field_refused = true;
+        crate::framewarp::note(crate::framewarp::WarpState::FieldRefused);
         tracing::warn!("frame warp: distortion field unavailable, leaving DLSS-G unwarped until resize");
     } else {
         p.warp_field = field;
@@ -2702,6 +2725,7 @@ pub(crate) fn before_resize() {
         p.reap();
         p.warp_field = None;
         p.field_refused = false;
+        crate::framewarp::clear_field_refused();
     }
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return };

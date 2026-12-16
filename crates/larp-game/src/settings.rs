@@ -33,11 +33,13 @@ pub enum Target {
     /// The driver's low latency mode (`larp_gpu::reflex`): 0 off, 1 on,
     /// 2 on with boost.
     Reflex,
-    /// Native experimental Frame Warp & Async Reprojection (`larp_gpu::framewarp`):
-    /// 0 off (default), 1 auto (NVIDIA Reflex 2 / Native), 2 nvidia, 3 native, 4 async.
+    /// Experimental NVIDIA Reflex 2 Frame Warp: 0 off (default), 1 on.
     FrameWarp,
     /// AMD Anti-Lag 2 (`larp_gpu::antilag`): 0 off, 1 on.
     AntiLag,
+    /// The most Frame Warp turns a frame, in degrees
+    /// (`larp_gpu::framewarp::set_reach`).
+    FrameWarpReach,
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
     /// title's own, 1 DLSS, 2 FSR.
     Upscaler,
@@ -53,7 +55,7 @@ pub enum Target {
     /// (`larp_gpu::dlss::nr`, experimental): 0 off, 1 on.
     NeuralRendering,
     /// The size its model works at, each side as a part of the picture's
-    /// (`larp_gpu::dlss::nr::ask_scale`): 1, 0.75 or 0.5.
+    /// (`larp_gpu::dlss::nr::ask_scale`): 1, 0.75, 0.5 or 0.25.
     NeuralRenderingScale,
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 3.
@@ -67,6 +69,9 @@ pub enum Target {
     FirstPerson,
     /// Horizontal field of view in whole degrees at 16:9. Default leaves the camera alone.
     FirstPersonFov,
+    /// Sets the title's time of day to a whole hour when it is changed in F10 (`apps/larp`
+    /// `gameclock`); the clock then runs on. Default leaves the clock alone.
+    TimeOfDay,
     /// One of the title's screen effects ([`ScreenEffect`]): 0 left out, 1 kept (the
     /// title's own look).
     ScreenEffect(ScreenEffect),
@@ -79,6 +84,8 @@ pub enum Target {
     DisplayMode,
     /// HDR10 output (`larp_gpu::hdr::ask_hdr`): 0 off (SDR), 1 on (HDR10).
     Hdr,
+    /// Paper white for the SDR UI plane and overlays on HDR10 output, in nits.
+    HdrPaperWhite,
     /// Composite draw distance scale (`lod_scale`, `grass_lod`, and inverse
     /// `small_cull_threshold` for `< 100%`) applied dynamically to un-overridden fields.
     DrawScale,
@@ -88,6 +95,8 @@ pub enum Target {
     TrafficDensity,
     /// F9 performance overlay size relative to the monitor's text scale.
     PanelScale,
+    /// Live override of the launcher rain fix. Default follows LARP_RAIN_FIX.
+    RainFix,
 }
 
 impl Target {
@@ -107,14 +116,18 @@ impl Target {
             Target::Reflex => Some("on"),
             Target::FrameWarp => Some("off"),
             Target::AntiLag => Some("on"),
+            Target::FrameWarpReach => Some("1.9"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("game"),
+            Target::TimeOfDay => Some("game"),
             Target::ScreenEffect(_) => Some("on"),
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
+            Target::RainFix => Some("launcher"),
+            Target::HdrPaperWhite => Some("150"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
         }
     }
@@ -128,6 +141,7 @@ impl Target {
             | Target::Reflex
             | Target::FrameWarp
             | Target::AntiLag
+            | Target::FrameWarpReach
             | Target::Upscaler
             | Target::Sharpening
             | Target::Sharpener
@@ -139,12 +153,15 @@ impl Target {
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::FirstPersonFov
+            | Target::TimeOfDay
             | Target::ScreenEffect(_)
             | Target::DisplayMode
             | Target::Hdr
+            | Target::HdrPaperWhite
             | Target::CrowdDensity
             | Target::TrafficDensity
-            | Target::PanelScale => false,
+            | Target::PanelScale
+            | Target::RainFix => false,
         }
     }
 }
@@ -293,9 +310,10 @@ pub struct Setting {
 }
 
 impl Setting {
-    /// Parsed and preserved in settings.ini, never listed by either settings UI.
+    /// Omitted from F10 and its generated settings.ini template. The launcher can opt in.
+    /// None is now: Reflex 2 Frame Warp is listed in F10 with its reach.
     pub const fn ini_only(&self) -> bool {
-        matches!(self.target, Target::FrameWarp)
+        false
     }
 
 
@@ -320,13 +338,19 @@ const fn c(text: &'static str, value: f64) -> Choice {
     Choice { text, value }
 }
 
-// Keep the INI text and the slider's numeric steps identical.
-macro_rules! degrees {
-    ($($angle:literal),+ $(,)?) => {
-        &[$(c(stringify!($angle), $angle as f64)),+]
+// Keep INI text and numeric menu choices identical.
+macro_rules! numbers {
+    ($($value:literal),+ $(,)?) => {
+        &[$(c(stringify!($value), $value as f64)),+]
     };
 }
 
+const HOURS: &[Choice] = &[
+    c("00:00", 0.0), c("01:00", 1.0), c("02:00", 2.0), c("03:00", 3.0), c("04:00", 4.0), c("05:00", 5.0),
+    c("06:00", 6.0), c("07:00", 7.0), c("08:00", 8.0), c("09:00", 9.0), c("10:00", 10.0), c("11:00", 11.0),
+    c("12:00", 12.0), c("13:00", 13.0), c("14:00", 14.0), c("15:00", 15.0), c("16:00", 16.0), c("17:00", 17.0),
+    c("18:00", 18.0), c("19:00", 19.0), c("20:00", 20.0), c("21:00", 21.0), c("22:00", 22.0), c("23:00", 23.0),
+];
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
@@ -442,6 +466,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_HDR"),
     },
     Setting {
+        key: "hdr_paper_white",
+        page: Page::Picture,
+        label: "HDR UI brightness",
+        about: "Paper white in nits for the separate HUD plane and VODKA overlays in HDR10.",
+        target: Target::HdrPaperWhite,
+        choices: numbers![80, 100, 120, 150, 180, 203, 250, 300, 350, 400, 450, 500],
+        when: When::Now,
+        env: Some("LARP_HDR_PAPER_WHITE"),
+    },
+    Setting {
         key: "frame_rate",
         page: Page::Picture,
         label: "Frame-rate cap",
@@ -539,7 +573,7 @@ pub const SETTINGS: &[Setting] = &[
         label: "Neural Rendering resolution",
         about: "Sets the model resolution. Lower settings reduce GPU work and fine detail. The display resolution stays the same.",
         target: Target::NeuralRenderingScale,
-        choices: &[c("100%", 1.0), c("75%", 0.75), c("50%", 0.5)],
+        choices: &[c("100%", 1.0), c("75%", 0.75), c("50%", 0.5), c("25%", 0.25)],
         when: When::Now,
         env: None,
     },
@@ -576,8 +610,8 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "frame_warp",
         page: Page::Picture,
-        label: "Reflex 2 Frame Warp (Experimental)",
-        about: "Experimental NVIDIA Reflex 2 Frame Warp (requires nvngx_latewarp.dll in dlss/ or streamline/). Warps each HUDless 3D frame to your latest camera aim right before display while keeping the HUD unwarped. Best in 1st-person at high FPS without Frame Gen. Off by default.",
+        label: "Reflex 2 Frame Warp",
+        about: "Experimental. Warps the 3D view to your aim. RTX, nvngx_latewarp.dll and an upscaler. Alone or with DLSS FG, not FSR/XeSS FG. Off by default.",
         target: Target::FrameWarp,
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
@@ -592,6 +626,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
         env: Some("LARP_ANTI_LAG"),
+    },
+    Setting {
+        key: "frame_warp_reach",
+        page: Page::Picture,
+        label: "Frame Warp reach",
+        about: "Degrees Frame Warp may turn a frame (less in 3rd person, vehicles, low FPS). Above 1.9 leaves NGX's cleanest kernel: more edge smear.",
+        target: Target::FrameWarpReach,
+        choices: &[c("1.0", 1.0), c("1.5", 1.5), c("1.9", 1.9), c("2.5", 2.5), c("3.0", 3.0), c("4.0", 4.0)],
+        when: When::Now,
+        env: Some("LARP_FRAME_WARP_MAX_DEG"),
     },
     Setting {
         key: "texture_detail",
@@ -629,13 +673,23 @@ pub const SETTINGS: &[Setting] = &[
         label: "First-person FOV",
         about: "Base horizontal field of view at 16:9. Zoom still works.",
         target: Target::FirstPersonFov,
-        choices: degrees![
+        choices: numbers![
             70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
             80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
             90, 91, 92, 93, 94, 95, 96, 97, 98, 99,
             100, 101, 102, 103, 104, 105, 106, 107, 108, 109,
             110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120,
         ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "time_of_day",
+        page: Page::Picture,
+        label: "Time of day",
+        about: "Sets the clock to this hour when you change it here; it then runs on as usual. Game build 1.0.2.1 only.",
+        target: Target::TimeOfDay,
+        choices: HOURS,
         when: When::Now,
         env: None,
     },
@@ -807,6 +861,16 @@ pub const SETTINGS: &[Setting] = &[
         env: None,
     },
     Setting {
+        key: "rain_fix",
+        page: Page::Picture,
+        label: "Rain Fix override (F10)",
+        about: "Default follows the launcher. On or Off overrides it immediately. Missions and cutscenes keep their own rain.",
+        target: Target::RainFix,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
         key: "panel_scale",
         page: Page::Picture,
         label: "Performance overlay size",
@@ -824,7 +888,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("local_shadow_quality", "Local shadow quality", "Quality of the shadows of local lights.", 0x4b8, Kind::I32, QUALITY, When::Reset),
     untested("mirror_quality", "Mirror quality", "Quality of mirror reflections.", 0x4bc, Kind::I32, QUALITY, When::Reset),
     untested("particle_quality", "Particle quality", "Quality of particles.", 0x4c0, Kind::I32, QUALITY, When::Now),
-    untested("reflection_quality", "Reflection quality", "Quality of reflections.", 0x4c4, Kind::I32, QUALITY, When::Start("a crash was reported after changing reflections during play")),
+    untested("reflection_quality", "Reflection quality", "Quality of reflections.", 0x4c4, Kind::I32, QUALITY, When::Start("the title stopped at a break when Ultra was set during play, VODKA #931")),
     untested("subsurface_scatter_quality", "Subsurface scattering", "Quality of subsurface scattering (skin and the like).", 0x4c8, Kind::I32, QUALITY, When::Reset),
     untested("tessellation", "Tessellation", "Tessellation level.", 0x4d0, Kind::I32, QUALITY, When::Now),
     untested("texture_quality", "Texture quality", "Texture quality; no reader of it was found.", 0x4d4, Kind::I32, QUALITY, When::Now),
@@ -973,6 +1037,45 @@ mod tests {
     }
 
     #[test]
+    fn neural_rendering_is_opt_in_and_defaults_to_full_resolution() {
+        assert_eq!(Target::NeuralRendering.layer_default(), Some("off"));
+        let def = SETTINGS.iter().find(|s| s.key == "neural_rendering_scale").unwrap();
+        assert_eq!(def.target, Target::NeuralRenderingScale);
+        assert_eq!(def.target.layer_default(), Some("100%"));
+        assert_eq!(def.choices, &[c("100%", 1.0), c("75%", 0.75), c("50%", 0.5), c("25%", 0.25)]);
+    }
+
+    #[test]
+    fn rain_fix_is_a_live_override_with_an_editable_default() {
+        let def = SETTINGS.iter().find(|s| s.key == "rain_fix").unwrap();
+        assert_eq!(def.page, Page::Picture);
+        assert_eq!(def.target, Target::RainFix);
+        assert_eq!(def.when, When::Now);
+        assert_eq!(def.choices, SWITCH);
+        assert_eq!(def.env, None, "the launcher must not lock the F10 switch");
+        assert_eq!(def.target.layer_default(), Some("launcher"));
+        assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
+        assert!(def.label.len() < 32 && lines(def.about, 74) <= 2);
+    }
+
+    #[test]
+    fn hdr_ui_brightness_changes_only_the_layer() {
+        let def = SETTINGS.iter().find(|s| s.key == "hdr_paper_white").unwrap();
+        assert_eq!(def.page, Page::Picture);
+        assert_eq!(def.target, Target::HdrPaperWhite);
+        assert_eq!(def.target.layer_default(), Some("150"));
+        assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
+        assert_eq!(def.when, When::Now);
+        assert_eq!(def.env, Some("LARP_HDR_PAPER_WHITE"));
+        let steps = [80, 100, 120, 150, 180, 203, 250, 300, 350, 400, 450, 500];
+        assert_eq!(def.choices.len(), steps.len());
+        for (c, nits) in def.choices.iter().zip(steps) {
+            assert_eq!(c.text, nits.to_string());
+            assert_eq!(c.value, f64::from(nits));
+        }
+    }
+
+    #[test]
     fn panel_scale_is_a_live_picture_setting() {
         let def = SETTINGS.iter().find(|s| s.key == "panel_scale").unwrap();
         assert_eq!(def.page, Page::Picture);
@@ -987,6 +1090,35 @@ mod tests {
             assert_eq!(choice.text, format!("{percent}%"));
             assert_eq!(choice.value, f64::from(percent) / 100.0);
         }
+    }
+
+    #[test]
+    fn frame_warp_is_a_live_f10_option_with_its_reach() {
+        let warp = SETTINGS.iter().find(|s| s.key == "frame_warp").unwrap();
+        assert_eq!(warp.page, Page::Picture);
+        assert_eq!(warp.target.layer_default(), Some("off"));
+        assert_eq!(warp.when, When::Now);
+        assert!(!warp.target.in_block() && !warp.at_launch() && !warp.ini_only());
+        // F10 draws the value at column 34 and two 74-column rows of help.
+        assert!(warp.label.len() < 32 && lines(warp.about, 74) <= 2, "{}", warp.about);
+        assert!(warp.about.starts_with("Experimental"));
+        for needed in ["RTX", "nvngx_latewarp.dll", "upscaler", "DLSS FG", "not FSR/XeSS", "Off by default"] {
+            assert!(warp.about.contains(needed), "{needed}");
+        }
+        let reach = SETTINGS.iter().find(|s| s.key == "frame_warp_reach").unwrap();
+        assert_eq!(reach.page, Page::Picture);
+        assert_eq!(reach.target, Target::FrameWarpReach);
+        assert_eq!(reach.target.layer_default(), Some("1.9"));
+        assert_eq!(reach.when, When::Now);
+        assert_eq!(reach.env, Some("LARP_FRAME_WARP_MAX_DEG"));
+        assert!(!reach.target.in_block() && !reach.at_launch() && !reach.ini_only());
+        assert!(reach.label.len() < 32 && lines(reach.about, 74) <= 2, "{}", reach.about);
+        let values: Vec<f64> = reach.choices.iter().map(|c| c.value).collect();
+        assert_eq!(values, [1.0, 1.5, 1.9, 2.5, 3.0, 4.0]);
+        for choice in reach.choices {
+            assert_eq!(choice.text.parse::<f64>().unwrap(), choice.value);
+        }
+        assert!(SETTINGS.iter().all(|s| !s.ini_only()));
     }
 
     #[test]

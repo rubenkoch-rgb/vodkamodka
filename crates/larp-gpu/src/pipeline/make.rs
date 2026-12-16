@@ -361,7 +361,9 @@ pub(crate) struct Pending {
     queue_state: AtomicU8,
     /// Startup preload tier ([`TIER_NONE`]..=[`TIER_PREDICTED`]).
     preload_tier: AtomicU8,
-    made: OnceLock<Option<HostPipeline>>,
+    // Replay can skip most pipelines using the warm manifest. Reserve space
+    // for a host pipeline only when we publish one for draws or dispatches.
+    made: OnceLock<Option<Box<HostPipeline>>>,
     /// What identifies it across runs (shader containers and state).
     key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
@@ -616,7 +618,7 @@ impl Pending {
                 &KEPT_FOR_DRAWS
             };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            let _ = self.made.set(made);
+            let _ = self.made.set(made.map(Box::new));
             // Full fence before reading `DONE_WAITERS` in `notify_done` so a waiter
             // that increments `DONE_WAITERS` before re-checking `self.made.get()`
             // can never miss a wakeup.
@@ -939,7 +941,7 @@ pub(crate) fn waiting() -> u64 {
 /// Non-blocking peek: returns the host pipeline only if already compiled,
 /// without queuing, waiting, or advancing drop/quad tracking.
 pub(crate) fn peek(p: &Arc<Pending>) -> Option<&HostPipeline> {
-    p.made.get().and_then(Option::as_ref)
+    p.made.get().and_then(Option::as_deref)
 }
 
 /// The host pipeline if it is made (or is made within the frame's budget);
@@ -958,7 +960,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 }
             }
         }
-        return made.as_ref();
+        return made.as_deref();
     }
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
@@ -1008,7 +1010,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             );
         }
     }
-    result?.as_ref()
+    result?.as_deref()
 }
 
 /// `LARP_WAIT_PIPELINES=1` forces synchronous waits even on depth-tested world
@@ -1280,9 +1282,18 @@ fn tell_episode() {
 
 /// Starts, once, the thread that feeds the title's watchdog twice a second
 /// while pipelines are queued or being made ([`WAITING`]) or a title thread
-/// waits for one, or all the time ([`feeds_always`]) (its heartbeat changes,
+/// waits for one, while no frame has begun for a few seconds, or all the
+/// time ([`feeds_always`]) (its heartbeat changes,
 /// as when the title advances: the watchdog ends the title after 30 seconds
 /// without a change), and ends the wait episodes ([`end_episode`]).
+///
+/// The no-frame stretch: mid-city a run stalled with the queue empty and
+/// no thread waiting (submitter between submissions, the title's main
+/// thread waiting on a title-side event; every layer thread idle) — the
+/// feeder slept, the watchdog fired at 30 s and ended the run at
+/// `+0x2215c35`. Feeding while the frame counter is frozen covers that
+/// class too: the stall survives in the log either way, and a title that
+/// recovers (streaming catch-up) is not ended for it.
 ///
 /// While the queue is not empty, and not only while a title thread waits
 /// in here: at its start the title maps its memory pool for some hundred
@@ -1296,13 +1307,24 @@ fn feeder() {
     STARTED.call_once(|| {
         let spawned = std::thread::Builder::new().name("larp-watchdog-feed".into()).spawn(|| {
             let mut fed = false;
+            let mut last_frame = u64::MAX;
+            let mut same_frames = 0u32;
             loop {
                 std::thread::sleep(Duration::from_millis(500));
+                let frame_now = crate::frame::current();
+                if frame_now == last_frame {
+                    same_frames = same_frames.saturating_add(1);
+                } else {
+                    last_frame = frame_now;
+                    same_frames = 0;
+                }
+                let stalled = same_frames >= 4;
                 let at = HEARTBEAT.load(Ordering::Relaxed);
                 if at != 0
                     && (WAITING.load(Ordering::Relaxed) != 0
                         || IN_WAIT.load(Ordering::Relaxed) != 0
                         || AT_PHASES.load(Ordering::Relaxed)
+                        || stalled
                         || feeds_always())
                 {
                     // SAFETY: the heartbeat of this build of the title
@@ -1535,15 +1557,30 @@ fn with_quad_key<T>(key: &str, use_key: impl FnOnce(&str) -> T) -> T {
     use_key(&hash.to_hex()[..32])
 }
 
+// Store the 32 hex digits from key_of and quad_key inline. Cloning the
+// String would allocate on every lookup and keep a second buffer on misses.
+type SharedPipelines = HashMap<[u8; 32], Arc<Pending>>;
+
+fn shared_key(key: &str) -> [u8; 32] {
+    key.as_bytes()
+        .try_into()
+        .expect("pipeline keys are 32 hex digits")
+}
+
 /// Title pipelines by key: the title's creation of one the list named
 /// gets the one queued or made already, and so does a second creation of
 /// the same.
-static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
+static SHARED: Mutex<Option<SharedPipelines>> = Mutex::new(None);
 
 /// The one pipeline with `p`'s key.
 pub(crate) fn shared(p: Pending) -> Arc<Pending> {
+    let key = shared_key(p.key());
     let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    shared.get_or_insert_with(HashMap::new).entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
+    shared
+        .get_or_insert_with(HashMap::new)
+        .entry(key)
+        .or_insert_with(|| Arc::new(p))
+        .clone()
 }
 
 /// Hands `p` to the workers unless it is queued or made, or one of its
@@ -2131,10 +2168,7 @@ impl StallWatch {
 
 const STALLED_TAIL: usize = 4;
 
-fn stalled_jobs(
-    map: &HashMap<String, Arc<Pending>>,
-    startup: bool,
-) -> Option<Vec<(&'static str, Arc<Pending>)>> {
+fn stalled_jobs(map: &SharedPipelines, startup: bool) -> Option<Vec<(&'static str, Arc<Pending>)>> {
     // A single job can stall a full startup listing (#1142) before it
     // enters the driver. Once per stall, look through the whole startup
     // map. Keep the smaller bound during gameplay to limit lock time.
@@ -3390,40 +3424,7 @@ fn workers() -> bool {
         for _ in 0..plan.spawn {
             // Failed spawns must not leave a hole at worker zero, the only
             // worker guaranteed to drain under critical memory pressure.
-            let i = started;
-            WORKERS.fetch_add(1, Ordering::Relaxed);
-            let spawned = super::worker_builder()
-                .name(format!("larp-pipelines-{i}"))
-                .spawn(move || {
-                    crate::host::disable_thread_power_throttling();
-                    // Its blobs wait for room in the writers' queue; a
-                    // title thread's do not (`super::blobs::queue`).
-                    super::blobs::waits_for_room();
-                    let mut current_bulk = None;
-                    sync_worker_priority(bulk_building(), &mut current_bulk);
-                    loop {
-                        if leaves(i, plan.steady, startup_active()) {
-                            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
-                            WORKERS.fetch_sub(1, Ordering::Relaxed);
-                            return;
-                        }
-                        let bulk = bulk_building();
-                        sync_worker_priority(bulk, &mut current_bulk);
-                        if !bulk {
-                            sync_driver_compiler_priority(false);
-                        }
-                        let asked = Instant::now();
-                        let Some(p) = next(i, &plan) else {
-                            WORKERS.fetch_sub(1, Ordering::Relaxed);
-                            return;
-                        };
-                        worker_makes(&p, asked, |p| p.make(prebind_on_worker));
-                    }
-                });
-            if let Err(e) = spawned {
-                WORKERS.fetch_sub(1, Ordering::Relaxed);
-                tracing::warn!(error = %e, "host pipeline workers: one not started");
-            } else {
+            if spawn_worker(started, plan, prebind_on_worker, None) {
                 started += 1;
             }
         }
@@ -3432,8 +3433,206 @@ fn workers() -> bool {
         if plan.spawn > plan.initial {
             QUEUE.lock().unwrap_or_else(|e| e.into_inner()).finish_spawning(plan.initial, started);
         }
+        let pool = Pool { plan, prebind: prebind_on_worker, sized: worker_sizing(), started };
+        let boost = WARM.lock().unwrap_or_else(|e| e.into_inner()).pool_started(pool);
+        if let Some(pool) = boost {
+            boost_warm_start(pool);
+        }
         started != 0
     })
+}
+
+/// Starts pipeline worker `i`. `warm_extra`: a warm-start worker
+/// ([`add_warm_start_workers`]), with [`super::blobs::MADE`] when it was
+/// added; it also leaves once the host compiles pipelines without a blob.
+fn spawn_worker(i: usize, plan: WorkerPlan, prebind_on_worker: bool, warm_extra: Option<u64>) -> bool {
+    WORKERS.fetch_add(1, Ordering::Relaxed);
+    let spawned = super::worker_builder()
+        .name(format!("larp-pipelines-{i}"))
+        .spawn(move || {
+            crate::host::disable_thread_power_throttling();
+            // Its blobs wait for room in the writers' queue; a
+            // title thread's do not (`super::blobs::queue`).
+            super::blobs::waits_for_room();
+            let mut current_bulk = None;
+            sync_worker_priority(bulk_building(), &mut current_bulk);
+            loop {
+                let compiling = warm_extra
+                    .is_some_and(|at| warm_extra_leaves(super::blobs::MADE.load(Ordering::Relaxed), at));
+                if compiling || leaves(i, plan.steady, startup_active()) {
+                    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
+                    WORKERS.fetch_sub(1, Ordering::Relaxed);
+                    return;
+                }
+                let bulk = bulk_building();
+                sync_worker_priority(bulk, &mut current_bulk);
+                if !bulk {
+                    sync_driver_compiler_priority(false);
+                }
+                let asked = Instant::now();
+                let Some(p) = next(i, &plan) else {
+                    WORKERS.fetch_sub(1, Ordering::Relaxed);
+                    return;
+                };
+                worker_makes(&p, asked, |p| p.make(prebind_on_worker));
+            }
+        });
+    match spawned {
+        Ok(_) => true,
+        Err(e) => {
+            WORKERS.fetch_sub(1, Ordering::Relaxed);
+            tracing::warn!(error = %e, "host pipeline workers: one not started");
+            false
+        }
+    }
+}
+
+/// The pool [`workers`] started, for [`add_warm_start_workers`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Pool {
+    plan: WorkerPlan,
+    prebind: bool,
+    sized: Sizing,
+    /// Workers started: the next one's index.
+    started: usize,
+}
+
+/// The two events a warm-start boost waits for, in either order: the pool
+/// started ([`workers`]) and the warm manifest loaded with entries
+/// ([`add_warm_start_workers`]). One lock for both, so neither order can lose
+/// the boost or apply it twice.
+#[derive(Debug, Default)]
+struct WarmStart {
+    pool: Option<Pool>,
+    manifest: bool,
+    applied: bool,
+}
+
+impl WarmStart {
+    const fn new() -> Self {
+        Self { pool: None, manifest: false, applied: false }
+    }
+
+    fn pool_started(&mut self, pool: Pool) -> Option<Pool> {
+        self.pool = Some(pool);
+        self.take()
+    }
+
+    fn manifest_loaded(&mut self) -> Option<Pool> {
+        self.manifest = true;
+        self.take()
+    }
+
+    /// The pool to boost, once, when both have happened.
+    fn take(&mut self) -> Option<Pool> {
+        if self.applied || !self.manifest {
+            return None;
+        }
+        let pool = self.pool?;
+        self.applied = true;
+        Some(pool)
+    }
+}
+
+static WARM: Mutex<WarmStart> = Mutex::new(WarmStart::new());
+
+/// Whether `pool` may be boosted for a warm start: default sizing (not
+/// `LARP_PIPELINE_WORKERS`, not an AMD driver), no opt-in startup recovery,
+/// and the startup hold still on.
+fn warm_boost_allowed(pool: &Pool, holding: bool) -> bool {
+    pool.sized == Sizing::Defaults && pool.plan.spawn <= pool.plan.initial && holding
+}
+
+/// How the worker counts were chosen: by the defaults for this CPU and RAM,
+/// or by `LARP_PIPELINE_WORKERS`, or capped for an AMD driver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sizing {
+    Defaults,
+    Asked,
+    Amd,
+}
+
+fn worker_sizing() -> Sizing {
+    let asked = ["LARP_PIPELINE_WORKERS", "LARP_PRELOAD_THREADS", "LARP_PRELOAD_CPU"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()));
+    if asked {
+        Sizing::Asked
+    } else if larp_shader::emit::host_is_amd() {
+        Sizing::Amd
+    } else {
+        Sizing::Defaults
+    }
+}
+
+/// Free physical RAM each warm-start worker is sized for: it loads blobs,
+/// which the driver turns into pipelines without compiling
+/// ([`PHYS_PER_WORKER`] is sized for a translation and a compile).
+const WARM_PHYS_PER_WORKER: u64 = 1 << 29;
+/// Pipelines the host may make without a blob after the warm-start workers
+/// were added before they leave: past it the driver is compiling (a driver
+/// update makes it refuse every blob), the case the RAM caps are for.
+const WARM_COMPILES: u64 = 32;
+
+/// Whether a warm-start worker added when [`super::blobs::MADE`] was `at`
+/// leaves now that it is `made`.
+fn warm_extra_leaves(made: u64, at: u64) -> bool {
+    made.saturating_sub(at) > WARM_COMPILES
+}
+
+/// The worker count for a warm start: up to every logical processor (at
+/// most 24) while the free physical RAM gives each [`WARM_PHYS_PER_WORKER`],
+/// never fewer than the `current` pool.
+fn warm_start_target(logical: usize, current: usize, avail_phys: Option<u64>) -> usize {
+    let by_cpu = logical.clamp(2, 24);
+    let by_ram = avail_phys.map_or(current, |avail| usize::try_from(avail / WARM_PHYS_PER_WORKER).unwrap_or(usize::MAX));
+    by_cpu.min(by_ram).max(current)
+}
+
+/// The warm manifest loaded with entries (`super::manifest::load`): the
+/// listed pipelines with a blob are passed over, and those still made at
+/// the start are mostly created from their blobs, which keeps the driver
+/// busy on the workers' threads but compiles nothing. The RAM caps that
+/// hold the pool to eight workers on a 32 GiB PC are sized for compiling
+/// (#244), so for the startup queue more workers are added, up to every
+/// logical processor. They stop with the startup hold, pause under memory
+/// pressure like every worker ([`next`]), and leave once the host starts
+/// compiling pipelines without a blob ([`WARM_COMPILES`]). Nothing changes
+/// with `LARP_PIPELINE_WORKERS` set, on an AMD driver (larp #208), with the
+/// opt-in startup recovery, or once the startup hold has ended.
+pub(super) fn add_warm_start_workers() {
+    // If the workers have not started yet, they apply it when they do ([`workers`]).
+    let boost = WARM.lock().unwrap_or_else(|e| e.into_inner()).manifest_loaded();
+    if let Some(pool) = boost {
+        boost_warm_start(pool);
+    }
+}
+
+/// Adds the warm-start workers to `pool` ([`add_warm_start_workers`]).
+fn boost_warm_start(pool: Pool) {
+    if !warm_boost_allowed(&pool, startup_active()) {
+        return;
+    }
+    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let current = pool.started;
+    let target = warm_start_target(logical, current, memory_status().map(|m| m.ull_avail_phys));
+    let at = super::blobs::MADE.load(Ordering::Relaxed);
+    let mut added = 0;
+    for i in current..target {
+        if !spawn_worker(i, pool.plan, pool.prebind, Some(at)) {
+            break;
+        }
+        added += 1;
+    }
+    if added > 0 {
+        tracing::info!(
+            added,
+            workers = current + added,
+            logical,
+            "host pipeline workers: warm start, more for the startup queue (blob loads; they stop with it, \
+             under memory pressure, or once pipelines are compiled)"
+        );
+    }
 }
 
 /// A worker makes `p`, which it asked for at `asked` ([`next`]), and counts
@@ -3701,7 +3900,7 @@ mod tests {
         let mut map = HashMap::with_capacity(100_000);
         let done = Arc::new(Pending::new(Vec::new(), None));
         for i in 0..8192 {
-            map.insert(i.to_string(), done.clone());
+            map.insert(shared_key(&format!("{i:032x}")), done.clone());
         }
         assert!(stalled_jobs(&map, false).is_none());
         assert!(stalled_jobs(&map, true).unwrap().is_empty());
@@ -3728,6 +3927,22 @@ mod tests {
             });
         }
         assert_eq!(attempts, [30, 31]);
+    }
+
+    #[test]
+    fn pending_pipeline_keeps_a_compact_result_even_on_failure() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        let pointer_slot = size_of::<OnceLock<Option<&HostPipeline>>>();
+        assert_eq!(std::mem::size_of_val(&p.made), pointer_slot);
+        assert!(p.made.get().is_none());
+        assert!(peek(&p).is_none());
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        p.asked.store(7, Ordering::Relaxed);
+        assert!(p.made.set(None).is_ok());
+        assert!(ready(&p).is_none());
+        assert!(peek(&p).is_none());
+        assert!(matches!(p.made.get(), Some(None)));
+        assert_eq!(p.pending_state(), None);
     }
 
     #[test]
@@ -4040,6 +4255,14 @@ mod tests {
     }
 
     #[test]
+    fn shared_keys_keep_all_digits_including_leading_zeroes() {
+        let first = "0000000000000000000000000000000a";
+        let second = "0000000000000000000000000000000b";
+        assert_eq!(&shared_key(first), first.as_bytes());
+        assert_ne!(shared_key(first), shared_key(second));
+    }
+
+    #[test]
     fn independently_reconstructed_graphics_share_base_and_quad() {
         let build = || shared(Pending::new(
             vec![test_shader("vertex", "39091efc022798de")],
@@ -4051,6 +4274,7 @@ mod tests {
         assert!(Arc::ptr_eq(&prior, &live));
         assert_eq!(live.preload_tier(), TIER_DRAWN);
         let variant = shared(Pending::quad_of(&prior));
+        assert!(!Arc::ptr_eq(&prior, &variant));
         assert!(Arc::ptr_eq(&variant, &shared(Pending::quad_of(&live))));
     }
 
@@ -4354,6 +4578,63 @@ mod tests {
             assert!(!queue.pause_for_memory(0, || panic!("last worker cannot pause")));
             assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &p));
         }
+    }
+
+    #[test]
+    fn a_warm_start_adds_workers_up_to_the_cpu_while_free_ram_allows() {
+        const GIB: u64 = 1 << 30;
+        // A 16-thread CPU on a 32 GiB PC held at eight: up to all sixteen.
+        assert_eq!(warm_start_target(16, 8, Some(20 * GIB)), 16);
+        // Half a GiB of free RAM each: 5 GiB free gives ten.
+        assert_eq!(warm_start_target(16, 8, Some(5 * GIB)), 10);
+        // Never fewer than the pool already running, never more than 24.
+        assert_eq!(warm_start_target(16, 8, Some(GIB)), 8);
+        assert_eq!(warm_start_target(64, 8, Some(200 * GIB)), 24);
+        // Free RAM unknown: nothing added.
+        assert_eq!(warm_start_target(16, 8, None), 8);
+    }
+
+    fn warm_pool(sized: Sizing, spawn: usize) -> Pool {
+        Pool { plan: WorkerPlan { steady: 8, initial: 8, spawn }, prebind: false, sized, started: 8 }
+    }
+
+    #[test]
+    fn the_warm_start_boost_happens_once_whichever_event_comes_first() {
+        let pool = warm_pool(Sizing::Defaults, 8);
+        // Workers first, as in a normal start: the manifest load applies it.
+        let mut state = WarmStart::new();
+        assert_eq!(state.pool_started(pool), None);
+        assert_eq!(state.manifest_loaded(), Some(pool));
+        assert_eq!(state.manifest_loaded(), None, "never twice");
+        // Manifest first: the pool start applies it.
+        let mut state = WarmStart::new();
+        assert_eq!(state.manifest_loaded(), None);
+        assert_eq!(state.pool_started(pool), Some(pool));
+        assert_eq!(state.pool_started(pool), None);
+        // No manifest with entries: no boost.
+        let mut state = WarmStart::new();
+        assert_eq!(state.pool_started(pool), None);
+    }
+
+    #[test]
+    fn the_warm_start_boost_keeps_out_of_asked_amd_recovery_and_ended_starts() {
+        assert!(warm_boost_allowed(&warm_pool(Sizing::Defaults, 8), true));
+        assert!(!warm_boost_allowed(&warm_pool(Sizing::Asked, 8), true), "LARP_PIPELINE_WORKERS");
+        assert!(!warm_boost_allowed(&warm_pool(Sizing::Amd, 8), true), "larp #208");
+        assert!(!warm_boost_allowed(&warm_pool(Sizing::Defaults, 12), true), "startup recovery");
+        assert!(!warm_boost_allowed(&warm_pool(Sizing::Defaults, 8), false), "startup hold over");
+    }
+
+    #[test]
+    fn warm_start_workers_leave_once_the_host_compiles() {
+        // Blob loads count nothing in MADE; a few compiles are tolerated.
+        assert!(!warm_extra_leaves(100, 100));
+        assert!(!warm_extra_leaves(100 + WARM_COMPILES, 100));
+        // Past the limit the driver is compiling (refused blobs after a
+        // driver update): the RAM caps apply again.
+        assert!(warm_extra_leaves(101 + WARM_COMPILES, 100));
+        // Compiles before the workers were added do not count.
+        assert!(!warm_extra_leaves(5_000, 5_000));
     }
 
     #[test]

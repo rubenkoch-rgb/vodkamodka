@@ -1229,16 +1229,22 @@ mod tiled_shadow_tests {
             0x65de113e23fa4fdd, 0x466ec41d3f9d24c0, 0x56f3bf2d9388e5a7,
             0x240cb516c1af0bc3, 0xb4b0427232707598, 0xabd7a22106898c66,
             0xd7db57731ada919b, 0x804b342cb4b9d1e9, // existing MiscCB route
-            0x922e1d0ee1e19a85, 0xbe6ce5d849d51127, // two #432 routes, paired by default
         ];
         for h in paired {
             assert_eq!(super::rule_of(h), Some(super::Rule::LanePairs), "{h:016x}");
             assert!(stripped_gone_of(h), "missing guarded fallback: {h:016x}");
         }
+        // vodkamodka: the two #432 routes and the RT local shadow classifier are paired
+        // only with LARP_PAIRED_SHADOWS=1; by default they run as in VODKA 0.7.1.
+        let on = crate::paired_shadows();
+        for h in [0x922e1d0ee1e19a85, 0xbe6ce5d849d51127] {
+            assert_eq!(super::rule_of(h), on.then_some(super::Rule::LanePairs), "{h:016x}");
+            assert!(stripped_gone_of(h), "missing guarded fallback: {h:016x}");
+        }
         assert_eq!(
             super::rule_of(0x2620_6188_6907_2a85),
-            Some(super::Rule::LanePairs),
-            "constant-cost RT local shadow classifier paired by default"
+            Some(if on { super::Rule::LanePairs } else { super::Rule::WaveWide }),
+            "constant-cost RT local shadow classifier"
         );
         // The four other #432 routes, plus the translated fallback for plain Cascades.
         for h in [0xf133e35efed2a48a, 0x20b78ee12ecdb57d, 0xce79e9eba7ae0348,

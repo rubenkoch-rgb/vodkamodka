@@ -12,8 +12,8 @@
 //! began.
 //! A reader of the trace finds the frames by "the title's present".
 
-use std::cell::RefCell;
 use larp_tracy::Zone;
+use std::cell::RefCell;
 
 /// A place or stage that has a zone.
 #[derive(Clone, Copy)]
@@ -124,35 +124,110 @@ fn of(place: Place) -> Zone {
     })
 }
 
+/// `Place::Present` as a number (`crate::framemarks`).
+pub(crate) const PRESENT: u16 = Place::Present as u16;
+
+/// A place's short name by its number (`crate::framemarks`).
+pub(crate) fn short(code: u16) -> &'static str {
+    const NAMES: [&str; 26] = [
+        "lock",
+        "plan_card_order",
+        "late_blocked",
+        "sweep",
+        "make_waiting",
+        "write-watch asking",
+        "steps (copies, refreshes, fills)",
+        "preludes",
+        "flushes",
+        "snapshots",
+        "pieces_send",
+        "texture_send",
+        "small_send",
+        "card_before",
+        "execute and signal",
+        "after the send",
+        "waited-for submission",
+        "the title's ExecuteCommandLists",
+        "execute_late: join the line",
+        "execute_late: wait under 256 lists",
+        "land: lists reset",
+        "release_held",
+        "the title's present",
+        "the title's queue Signal",
+        "the title's queue Wait",
+        "frame event wait",
+    ];
+    NAMES.get(usize::from(code)).copied().unwrap_or("?")
+}
+
 /// A place's zone and the stage it interrupts, until the guard goes.
 #[must_use]
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    /// The frame mark to end (`crate::framemarks`), 0 for none.
+    mark: u16,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
+    let mark = if crate::framemarks::recording() {
+        let code = crate::framemarks::PLACE_BASE + place as u16;
+        if matches!(place, Place::Present) {
+            crate::framemarks::present_begins(code);
+        } else {
+            crate::framemarks::begin(code);
+        }
+        code
+    } else {
+        0
+    };
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened {
+            zone: None,
+            outer: None,
+            mark,
+        };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened {
+        zone: Some(zone),
+        outer,
+        mark,
+    }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    let mark = if crate::framemarks::recording() {
+        crate::framemarks::begin(crate::framemarks::SUBMISSION);
+        crate::framemarks::stage(crate::framemarks::PLACE_BASE + Place::Lock as u16);
+        crate::framemarks::SUBMISSION
+    } else {
+        0
+    };
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened {
+            zone: None,
+            outer: None,
+            mark,
+        };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened {
+        zone: Some(zone),
+        outer,
+        mark,
+    }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        if self.mark != 0 {
+            crate::framemarks::end(self.mark);
+        }
         if !larp_tracy::ON {
             return;
         }
@@ -167,6 +242,9 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    if crate::framemarks::recording() {
+        crate::framemarks::stage(crate::framemarks::PLACE_BASE + place as u16);
+    }
     if !larp_tracy::ON {
         return;
     }

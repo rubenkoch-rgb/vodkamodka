@@ -46,6 +46,12 @@ pub(crate) struct HeapDesc {
     nodes: u32,
 }
 
+impl HeapDesc {
+    fn shader_visible(&self) -> bool {
+        self.flags & SHADER_VISIBLE != 0 && matches!(self.kind, VIEWS_KIND | SAMPLERS)
+    }
+}
+
 /// Newer titles (the title) pass the description followed by
 /// memory of their own for the descriptors: an address and its size in
 /// bytes, or a null address to have the heap allocate (inferred from the
@@ -89,8 +95,7 @@ impl Heap {
         if let Some(h) = self.host.get() {
             return h.as_deref();
         }
-        if self.desc.flags & SHADER_VISIBLE == 0 || !matches!(self.desc.kind, VIEWS_KIND | SAMPLERS)
-        {
+        if !self.desc.shader_visible() {
             return None;
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -153,7 +158,24 @@ pub(crate) fn test_view_heap() -> Box<Heap> {
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
 /// start, end, heap. Changed when a heap is made or dropped, and held by
 /// [`release_dynamic`] over its use of one.
-static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
+static SHADER_HEAPS: ShaderHeaps = ShaderHeaps {
+    ranges: std::sync::RwLock::new(Vec::new()),
+    generation: std::sync::atomic::AtomicU64::new(0),
+};
+
+type HeapRanges = Vec<(u64, u64, usize)>;
+
+#[derive(Default)]
+struct ShaderHeaps {
+    ranges: std::sync::RwLock<HeapRanges>,
+    generation: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Default)]
+struct HeapSnapshot {
+    ranges: HeapRanges,
+    generation: u64,
+}
 
 /// A reset can run while the title destroys a descriptor heap. Pin just
 /// the host heap for the scan, without reading through a title pointer or
@@ -171,34 +193,63 @@ pub(crate) fn unmake_reset_views(keys: &std::collections::HashSet<u64>) -> u32 {
     heaps.into_iter().map(|(start, heap)| heap.unmake_reset_views(start, step, keys)).sum()
 }
 
-/// [`SHADER_HEAPS`] as of its last change, for [`shader_slot`]: every
-/// recording thread asks at every descriptor the title writes, and a lock's
-/// count, even one only read, is a line of memory they pass between them. A
-/// list is published whole and stays for the run (a reader may be in it):
-/// one for each heap made or dropped, a few a run. A reader in an older
-/// list may find a heap dropped since, where the lock had the drop wait for
-/// it: only for a descriptor the title writes into a heap it is releasing,
-/// whose callers used the heap past the lock as well.
-static SHADER_HEAPS_READ: std::sync::atomic::AtomicPtr<Vec<(u64, u64, usize)>> =
-    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+impl ShaderHeaps {
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, HeapRanges> {
+        self.ranges.read().unwrap_or_else(|e| e.into_inner())
+    }
 
-/// Changes [`SHADER_HEAPS`] by `f` and publishes it.
-fn shader_heaps_change(f: impl FnOnce(&mut Vec<(u64, u64, usize)>)) {
-    let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
-    f(&mut heaps);
-    let read = Box::leak(Box::new(heaps.clone()));
-    SHADER_HEAPS_READ.store(read, std::sync::atomic::Ordering::Release);
+    fn change(&self, f: impl FnOnce(&mut HeapRanges)) {
+        use std::sync::atomic::Ordering;
+        let mut ranges = self.ranges.write().unwrap_or_else(|e| e.into_inner());
+        f(&mut ranges);
+        let next = self.generation.load(Ordering::Relaxed).saturating_add(1);
+        self.generation.store(next, Ordering::Release);
+    }
+
+    /// Each recording thread reuses one buffer. Take the read lock only on
+    /// a change, keeping the lock's reader count off the descriptor write path.
+    fn find(&self, handle: u64, snapshot: &mut HeapSnapshot) -> Option<usize> {
+        use std::sync::atomic::Ordering;
+        let generation = self.generation.load(Ordering::Acquire);
+        // Never let a generation wrap and validate a stale heap address.
+        if snapshot.generation != generation || generation == u64::MAX {
+            self.refresh(snapshot);
+        }
+        containing_heap(&snapshot.ranges, handle)
+    }
+
+    // Copy the ranges and their generation under the same lock. A writer
+    // may already have advanced beyond the generation we saw in find.
+    #[cold]
+    fn refresh(&self, snapshot: &mut HeapSnapshot) {
+        let ranges = self.read();
+        snapshot.ranges.clone_from(&ranges);
+        snapshot.generation = self.generation.load(std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn containing_heap(ranges: &[(u64, u64, usize)], handle: u64) -> Option<usize> {
+    let &(_, _, at) = ranges
+        .iter()
+        .find(|&&(start, end, _)| (start..end).contains(&handle))?;
+    Some(at)
 }
 
 /// The shader-visible heap holding `handle`, and the descriptor's index.
 fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
-    // SAFETY: null, or a list published for the run.
-    let heaps = unsafe { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() }?;
-    let &(_, _, at) = heaps
-        .iter()
-        .find(|&&(start, end, _)| (start..end).contains(&handle))?;
-    // SAFETY: a heap is in the list until it is dropped, and the title
-    // writes no descriptor into a heap it is releasing ([`SHADER_HEAPS_READ`]).
+    thread_local! {
+        static LOCAL: std::cell::RefCell<HeapSnapshot> = const {
+            std::cell::RefCell::new(HeapSnapshot { ranges: Vec::new(), generation: 0 })
+        };
+    }
+    let at = LOCAL
+        .try_with(|local| SHADER_HEAPS.find(handle, &mut local.borrow_mut()))
+        .unwrap_or_else(|_| {
+            // Thread-local destruction may already have run.
+            containing_heap(&SHADER_HEAPS.read(), handle)
+        })?;
+    // SAFETY: the snapshot copies addresses only. As before, callers must
+    // keep the heap live throughout access to its descriptors.
     let heap = unsafe { &*(at as *const Heap) };
     Some((heap, heap.index(handle)?))
 }
@@ -295,7 +346,12 @@ pub(crate) fn view_slot_returning(handle: u64) {
         && let Some(Some(host)) = heap.host.get()
         && (host.amd || host.keeps(index))
     {
-        mirror_now(handle);
+        if waiting_fast() {
+            // The heap is already materialized and the slot is still ours.
+            let _ = host.mirror_by(index, handle, host::By::Drain);
+        } else {
+            mirror_now(handle);
+        }
     }
 }
 
@@ -341,7 +397,7 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let heaps = SHADER_HEAPS.read();
     if heaps.iter().any(|&(_, _, h)| h == heap)
         // SAFETY: registered heaps are live (removed when dropped).
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
@@ -352,8 +408,10 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
 
 impl Drop for Heap {
     fn drop(&mut self) {
-        let at = std::ptr::from_ref::<Heap>(self) as usize;
-        shader_heaps_change(|heaps| heaps.retain(|&(_, _, h)| h != at));
+        if self.desc.shader_visible() {
+            let at = std::ptr::from_ref::<Heap>(self) as usize;
+            SHADER_HEAPS.change(|heaps| heaps.retain(|&(_, _, h)| h != at));
+        }
         // Both caches are keyed by the HostHeap's address, which a later
         // Box<Heap> may reuse. Drop them before this heap's fields go.
         if let Some(Some(host)) = self.host.get() {
@@ -1167,23 +1225,59 @@ fn wait_for(resource: usize, handle: u64) {
     }
 }
 
+fn waiting_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VODKA_WAITING_FAST").is_some_and(|v| v == "1"))
+}
+
+// Stop at the first hit. Mirroring its slots can register a new wait for a
+// resource still in this drain. Bound the lock hold for concurrent writers.
+fn next_waiting(
+    made: &mut impl Iterator<Item = usize>,
+    waiting: &mut std::collections::BTreeMap<usize, Vec<u64>>,
+    limit: usize,
+) -> Option<(usize, Vec<u64>)> {
+    made.take(limit).find_map(|resource| waiting.remove(&resource).map(|h| (resource, h)))
+}
+
+#[test]
+fn waiting_batch_allows_reregistration_between_hits() {
+    let mut made = [1, 2, 3, 2].into_iter();
+    let mut waiting = std::collections::BTreeMap::from([(2, vec![10])]);
+    assert_eq!(next_waiting(&mut made, &mut waiting, 1), None);
+    assert_eq!(next_waiting(&mut made, &mut waiting, 32), Some((2, vec![10])));
+    waiting.insert(2, vec![11]);
+    assert_eq!(next_waiting(&mut made, &mut waiting, 32), Some((2, vec![11])));
+    assert!(waiting.is_empty());
+}
+
 /// Makes the host slots that waited for a texture's host copy, for the
 /// textures made since the last call. Called before a submission runs, by
 /// the thread that submits: a slot is read when a list runs.
 pub(crate) fn make_waiting() {
+    thread_local! {
+        static SPARE: std::cell::Cell<Vec<usize>> = const { std::cell::Cell::new(Vec::new()) };
+    }
+    let fast = waiting_fast();
+    let mut spare = if fast { SPARE.take() } else { Vec::new() };
     // The copies a drain left to this submission ([`stated_late`]), first:
     // each making notes its texture made, for the slots below.
-    let stated = std::mem::take(&mut *STATED_LATE.lock().unwrap_or_else(|e| e.into_inner()));
-    for resource in stated {
+    std::mem::swap(&mut *STATED_LATE.lock().unwrap_or_else(|e| e.into_inner()), &mut spare);
+    for resource in spare.drain(..) {
         crate::resource::host_copy_stated(resource as This);
     }
-    let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
-    for resource in made {
-        let handles = WAITING
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&resource);
-        for handle in handles.into_iter().flatten() {
+    if !fast {
+        spare = Vec::new();
+    }
+    std::mem::swap(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()), &mut spare);
+    let mut made = spare.iter().copied();
+    while made.len() != 0 {
+        let next = {
+            let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+            next_waiting(&mut made, &mut waiting, if fast { 32 } else { 1 })
+        };
+        let Some((resource, handles)) = next else { continue };
+        for handle in handles {
             // Only if the slot still holds a view of that texture: the
             // title may have written it since (and a view of another
             // texture without a host copy must go on waiting).
@@ -1200,6 +1294,10 @@ pub(crate) fn make_waiting() {
                 host.mirror(index, handle, true);
             }
         }
+    }
+    if fast {
+        crate::host::Reuse::reuse(&mut spare);
+        SPARE.set(spare);
     }
 }
 
@@ -1244,6 +1342,9 @@ fn write_words_in_table(handle: u64, i: u32, generation: u32, carried: Option<[u
         // SAFETY: the handle is a descriptor slot, at least 16 bytes.
         None => unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) },
     }
+    // Direct creation (including CBVs) and event writes bypass copy_simple.
+    // Publish the persistent table's new epoch before releasing the stripe.
+    crate::tablefill::written(handle, 1);
 }
 
 /// A slot's record is read by threads other than the one that writes it:
@@ -1339,27 +1440,35 @@ fn wait_for_writer(stripe: &std::sync::atomic::AtomicU64, observed: u64) {
     }
 }
 
+/// Spin iterations before yielding or parking in `WaitOnAddress` under burst
+/// descriptor write contention: keeps fast cache-miss retries without burning
+/// SMT sibling cores on <=16T CPUs when a writer is preempted.
+const READ_RECORD_YIELD: u32 = 64;
+const READ_RECORD_SPINS: u32 = 128;
+
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
 #[inline]
 pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
+    read_striped(handle, || read_words::<N>(handle))
+}
+
+/// Keep the guest's aligned load width separate from the retry protocol.
+/// Tests can exercise the same protocol with concurrently updated Rust atomics.
+#[inline]
+fn read_striped<const N: usize>(handle: u64, mut read: impl FnMut() -> [u32; N]) -> [u32; N] {
     use std::sync::atomic::Ordering;
     let stripe = stripe(handle);
     #[cfg(feature = "diagnostics")]
     let mut again = false;
-    let mut spins = 0;
+    let mut spins: u32 = 0;
     loop {
         let before = stripe.load(Ordering::Acquire);
         if before & STRIPE_WRITERS == 0 {
-            let words = read_words::<N>(handle);
-            // The words are read before the stripe is read again. On x86-64 TSO
-            // loads are already ordered with respect to later loads, so a compiler
-            // fence suffices without emitting an extra barrier; other architectures
-            // use an acquire fence.
-            #[cfg(target_arch = "x86_64")]
-            std::sync::atomic::compiler_fence(Ordering::Acquire);
-            #[cfg(not(target_arch = "x86_64"))]
+            let words = read();
+            // Pair with writing's release fence before checking the stripe.
+            // On x86-64 this acquire fence compiles to a compiler barrier.
             std::sync::atomic::fence(Ordering::Acquire);
             if stripe.load(Ordering::Relaxed) == before {
                 #[cfg(feature = "diagnostics")]
@@ -1368,7 +1477,7 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
                 }
                 return words;
             }
-        } else if spins >= 32 {
+        } else if spins >= READ_RECORD_SPINS {
             wait_for_writer(stripe, before);
             spins = 0;
         }
@@ -1377,7 +1486,11 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
         {
             again = true;
         }
-        std::hint::spin_loop();
+        if spins == READ_RECORD_YIELD {
+            std::thread::yield_now();
+        } else {
+            std::hint::spin_loop();
+        }
     }
 }
 
@@ -1923,7 +2036,7 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         for i in 0..u64::from(count) {
             mirror(dst + i * step, host::By::Write);
         }
-        // The only writes into the title's persistent tables.
+        // Advance every persistent table overlapped by the copy.
         if kind == VIEWS_KIND {
             crate::tablefill::written(dst, len);
         }
@@ -2033,7 +2146,7 @@ pub(crate) extern "system" fn create_heap(
             Err(hr) => return hr,
         }
     };
-    let visible = desc.flags & SHADER_VISIBLE != 0 && matches!(desc.kind, VIEWS_KIND | SAMPLERS);
+    let visible = desc.shader_visible();
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
         desc,
@@ -2044,7 +2157,7 @@ pub(crate) extern "system" fn create_heap(
     });
     if visible {
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
-        shader_heaps_change(|heaps| heaps.push((start, start + size, at)));
+        SHADER_HEAPS.change(|heaps| heaps.push((start, start + size, at)));
     }
     object::hand_out(DESCRIPTOR_HEAP, heap, iid, &HEAP_IIDS, out)
 }
@@ -2078,6 +2191,65 @@ static FUNCTIONS: Table<24> = {
     f[10] = start as *const (); // 0x50 GPU
     Table(f)
 };
+
+#[cfg(test)]
+mod shader_heap_tests {
+    use super::*;
+
+    #[test]
+    fn only_shader_visible_views_and_samplers_enter_the_registry() {
+        for kind in 0..4 {
+            for flags in [0, 2, SHADER_VISIBLE, SHADER_VISIBLE | 2] {
+                let desc = HeapDesc {
+                    kind,
+                    count: 1,
+                    flags,
+                    nodes: 0,
+                };
+                assert_eq!(desc.shader_visible(), kind < 2 && flags & 1 != 0);
+            }
+        }
+    }
+
+    #[test]
+    fn refresh_reuses_storage_and_preserves_first_match_and_bounds() {
+        let heaps = ShaderHeaps::default();
+        let mut snapshot = HeapSnapshot::default();
+        assert_eq!(heaps.find(32, &mut snapshot), None);
+        heaps.change(|ranges| ranges.extend([(32, 96, 1), (64, 128, 2)]));
+        assert_eq!(heaps.find(31, &mut snapshot), None);
+        assert_eq!(heaps.find(32, &mut snapshot), Some(1));
+        assert_eq!(heaps.find(95, &mut snapshot), Some(1));
+        assert_eq!(heaps.find(96, &mut snapshot), Some(2));
+        assert_eq!(heaps.find(128, &mut snapshot), None);
+
+        let storage = snapshot.ranges.as_ptr();
+        std::thread::scope(|s| {
+            s.spawn(|| heaps.change(|ranges| ranges.retain(|&(_, _, at)| at != 1)));
+        });
+        assert_eq!(heaps.find(32, &mut snapshot), None);
+        assert_eq!(heaps.find(64, &mut snapshot), Some(2));
+        heaps.change(|ranges| ranges.clear());
+        assert_eq!(heaps.find(64, &mut snapshot), None);
+        heaps.change(|ranges| ranges.push((32, 96, 3)));
+        assert_eq!(heaps.find(64, &mut snapshot), Some(3));
+        assert_eq!(snapshot.ranges.as_ptr(), storage);
+    }
+
+    #[test]
+    fn saturated_generation_never_reuses_a_stale_address() {
+        let mut heaps = ShaderHeaps::default();
+        *heaps.generation.get_mut() = u64::MAX - 1;
+        let mut snapshot = HeapSnapshot::default();
+        heaps.change(|ranges| ranges.push((0, 32, 1)));
+        assert_eq!(heaps.find(0, &mut snapshot), Some(1));
+        heaps.change(|ranges| ranges[0].2 = 2);
+        assert_eq!(heaps.find(0, &mut HeapSnapshot::default()), Some(2));
+        assert_eq!(heaps.find(0, &mut snapshot), Some(2));
+        heaps.change(|ranges| ranges.clear());
+        assert_eq!(heaps.find(0, &mut snapshot), None);
+    }
+}
 
 #[cfg(test)]
 mod placed_view_tests {
@@ -2199,5 +2371,56 @@ mod placed_view_tests {
         assert!(!views.index.contains_key(&a) && !views.index.contains_key(&b));
         assert_eq!(first[0], third[0]);
         assert_ne!(first[1], third[1]);
+    }
+
+    #[test]
+    fn read_record_spin_budget_yields_and_concurrent_reads_never_tear() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+        assert_eq!(READ_RECORD_SPINS, 128);
+        assert_eq!(READ_RECORD_YIELD, 64);
+        let slot = [VIEW_TAG, 1, 1, 1, 1, 1, 1, 1].map(AtomicU32::new);
+        let handle = slot.as_ptr() as u64;
+        let overlap = Barrier::new(2);
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                overlap.wait();
+                for v in 2..=2000 {
+                    {
+                        let _guard = writing(handle);
+                        for word in &slot[1..] {
+                            word.store(v, Relaxed);
+                        }
+                    }
+                    if v == 2 {
+                        overlap.wait();
+                    }
+                }
+            });
+            let mut attempts = 0;
+            loop {
+                let words = read_striped::<8>(handle, || {
+                    attempts += 1;
+                    std::array::from_fn(|i| {
+                        if attempts == 1 && i == 2 {
+                            // Force the very first snapshot to straddle a write.
+                            overlap.wait();
+                            overlap.wait();
+                        }
+                        slot[i].load(Relaxed)
+                    })
+                });
+                assert!(attempts >= 2);
+                assert_eq!(words[0], VIEW_TAG);
+                let v = words[1];
+                assert!((2..=2000).contains(&v));
+                assert_eq!(&words[1..], &[v; 7]);
+                if writer.is_finished() {
+                    break;
+                }
+            }
+            writer.join().unwrap();
+        });
     }
 }

@@ -153,6 +153,7 @@ pub fn open(base: usize, len: usize) {
     RANGE[0].store(base as u64, Relaxed);
     RANGE[1].store(slots * LARGE, Relaxed);
     *SHADOWS.write().unwrap_or_else(|e| e.into_inner()) = vec![None; slots as usize];
+    SHADOWS_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     tracing::debug!(
         base = format_args!("{base:#x}"),
         len = format_args!("{:#x}", slots * LARGE),
@@ -307,6 +308,10 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 /// The host copy object of each slot (an own buffer's in each of its
 /// slots), read at every bind without the state's lock.
 static SHADOWS: RwLock<Vec<Option<Arc<Shadow>>>> = RwLock::new(Vec::new());
+/// Monotonic generation bumped under `SHADOWS.write()` whenever a slot changes.
+/// Lets hot-path readers keep a thread-local `Rc<Arc<Shadow>>` cache with zero
+/// `RwLock` and zero atomic `Arc` refcount traffic across worker threads.
+static SHADOWS_GEN: AtomicU64 = AtomicU64::new(1);
 
 fn slot_of(address: u64) -> u32 {
     ((address - RANGE[0].load(Relaxed)) / LARGE) as u32
@@ -334,6 +339,25 @@ impl State {
         found
     }
 
+    /// The caller releases every returned address under the same lock.
+    /// Every piece indexed in a fully returned page overlaps the release.
+    /// Take its list once instead of filtering it again for each piece.
+    /// `release` still removes crossing pieces from neighbouring pages.
+    fn take_for_release(&mut self, a: usize, b: usize) -> Vec<u64> {
+        if !a.is_multiple_of(REACH) || !b.is_multiple_of(REACH) {
+            return self.meeting(a, b);
+        }
+        let mut pages = (a / REACH..b / REACH).filter_map(|part| self.by_system.remove(&part));
+        let mut found = pages.next().unwrap_or_default();
+        for page in pages {
+            found.extend(page);
+        }
+        // Match meeting's order and release a piece spanning pages only once.
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
     /// What waited for submissions that have now finished is free again.
     fn settle(&mut self) {
         let finished = crate::host::submissions().1;
@@ -356,6 +380,7 @@ impl State {
                                 *e = None;
                             }
                         }
+                        SHADOWS_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
                         // Views staged there answer no more.
                         let start = slot_address(slot);
                         crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
@@ -433,6 +458,7 @@ impl State {
                     *e = Some(shadow.clone());
                 }
             }
+            SHADOWS_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
         let free = large.then(|| BTreeMap::from([(0, UNITS)]));
@@ -774,7 +800,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let Some((buffer, offset, data)) = upload else {
         add(NO_UPLOAD, 1);
         said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
-        release_room(len as u64);
+        release_room(state(), len as u64);
         return;
     };
     // SAFETY: the upload memory cut for these `len` bytes.
@@ -786,7 +812,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let s = g.get_or_insert_with(State::default);
     let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
     else {
-        s.bytes = s.bytes.saturating_sub(len as u64);
+        release_room(g, len as u64);
         return;
     };
     let (to, offset_in) = to;
@@ -820,9 +846,13 @@ fn wait_for_room(len: u64) {
     g.get_or_insert_with(State::default).bytes += len;
 }
 
-fn release_room(len: u64) {
-    if let Some(s) = state().as_mut() {
+/// Gives back a reservation that queued no copy, under `g`, and wakes
+/// the waiters after unlocking.
+fn release_room(mut g: std::sync::MutexGuard<'_, Option<State>>, len: u64) {
+    if let Some(s) = g.as_mut() {
         s.bytes = s.bytes.saturating_sub(len);
+        drop(g);
+        DRAINED.notify_all();
     }
 }
 
@@ -833,10 +863,12 @@ pub(crate) fn take() -> Vec<crate::host::CopyUp> {
     let Some(s) = g.as_mut() else { return Vec::new() };
     s.settle();
     let copies = std::mem::take(&mut s.copies);
-    let had = s.bytes;
-    s.bytes = 0;
+    // Deduct only the queued copies taken: a go_up still preparing its
+    // upload keeps its reservation until it queues or releases it.
+    let taken: u64 = copies.iter().map(|c| c.len).sum();
+    s.bytes = s.bytes.saturating_sub(taken);
     drop(g);
-    if had != 0 {
+    if !copies.is_empty() {
         DRAINED.notify_all();
     }
     copies
@@ -887,15 +919,163 @@ pub(crate) fn released(system: usize, len: usize) {
     }
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
-    for address in s.meeting(system, system + len.max(1)) {
+    for address in s.take_for_release(system, system + len.max(1)) {
         s.release(address);
         add(RELEASED, 1);
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn insert(s: &mut State, address: u64, system: usize, used: usize) {
+        s.pieces.insert(
+            address,
+            Piece {
+                id: address,
+                slot: 0,
+                offset: address,
+                len: (used as u64).max(1).next_multiple_of(UNIT),
+                system,
+                used,
+                object: address as usize,
+                bind: 0,
+                kind: Kind::Placed,
+                written: false,
+                span: None,
+                #[cfg(feature = "diagnostics")]
+                bound: false,
+            },
+        );
+        s.by_object.insert(address as usize, address);
+        for part in system / REACH..=(system + used.max(1) - 1) / REACH {
+            s.by_system.entry(part).or_default().push(address);
+        }
+    }
+
+    #[test]
+    fn whole_pages_are_taken_once_in_address_order() {
+        let mut s = State::default();
+        insert(&mut s, 3 * UNIT, REACH - 1, 2);
+        insert(&mut s, UNIT, 2 * REACH - 1, 2);
+        insert(&mut s, 2 * UNIT, 2 * REACH, 0);
+        insert(&mut s, 4 * UNIT, 3 * REACH, 1);
+        let expected = s.meeting(REACH, 3 * REACH);
+        assert_eq!(expected, [UNIT, 2 * UNIT, 3 * UNIT]);
+        let taken = s.take_for_release(REACH, 3 * REACH);
+        assert_eq!(taken, expected);
+        assert!(!s.by_system.contains_key(&1));
+        assert!(!s.by_system.contains_key(&2));
+        assert_eq!(s.by_system[&0], [3 * UNIT]);
+        for address in taken {
+            s.release(address);
+        }
+        assert!(!s.by_system.contains_key(&0));
+        assert_eq!(s.by_system[&3], [4 * UNIT]);
+        assert_eq!(s.by_object.len(), 1);
+        let units: Vec<_> = s
+            .resting
+            .iter()
+            .map(|(_, rest)| match rest {
+                Rest::Units(_, first, _, _) => *first,
+                Rest::Own(_) => panic!("expected a piece of the shared buffer"),
+            })
+            .collect();
+        assert_eq!(units, [1, 2, 3]);
+    }
+
+    #[test]
+    fn partial_page_release_preserves_unrelated_pieces() {
+        let mut s = State::default();
+        insert(&mut s, UNIT, 0, 4096);
+        insert(&mut s, 32 * UNIT, 4096, 4096);
+        insert(&mut s, 64 * UNIT, 8192, 4096);
+        assert_eq!(s.take_for_release(0, 4096), [UNIT]);
+        assert_eq!(s.take_for_release(8192, REACH), [64 * UNIT]);
+        assert_eq!(s.take_for_release(4096, 8192), [32 * UNIT]);
+        assert_eq!(s.by_system[&0], [UNIT, 32 * UNIT, 64 * UNIT]);
+    }
+}
+
+/// Thread-local 8-slot MRU cache of `pieces::SHADOWS` entries (release builds).
+/// Eliminates both `SHADOWS.read()` RwLock acquisitions and `Arc::clone`/`Arc::drop`
+/// atomic refcount contention across parallel command-list recording threads.
+#[cfg(not(feature = "diagnostics"))]
+struct PieceCache {
+    epoch: u64,
+    count: usize,
+    slots: [u32; 8],
+    shadows: [Option<std::rc::Rc<Arc<Shadow>>>; 8],
+}
+
+#[cfg(not(feature = "diagnostics"))]
+impl PieceCache {
+    const fn new() -> Self {
+        Self {
+            epoch: 0,
+            count: 0,
+            slots: [0; 8],
+            shadows: [const { None }; 8],
+        }
+    }
+
+    fn clear(&mut self, epoch: u64) {
+        for s in &mut self.shadows[..self.count] {
+            *s = None;
+        }
+        self.count = 0;
+        self.epoch = epoch;
+    }
+}
+
+#[cfg(not(feature = "diagnostics"))]
+thread_local! {
+    static PIECE_CACHE: std::cell::RefCell<PieceCache> = const { std::cell::RefCell::new(PieceCache::new()) };
+}
+
+/// Fast thread-local lookup of the host copy object holding piece `address`
+/// without `SHADOWS.read()` or `Arc` atomic refcount traffic on cache hits.
+#[cfg(not(feature = "diagnostics"))]
+pub(crate) fn answer_rc(address: u64) -> Option<std::rc::Rc<Arc<Shadow>>> {
+    if !holds(address, 1) {
+        return None;
+    }
+    let slot = slot_of(address);
+    let epoch = SHADOWS_GEN.load(std::sync::atomic::Ordering::Acquire);
+    PIECE_CACHE.with_borrow_mut(|cache| {
+        if cache.epoch != epoch {
+            cache.clear(epoch);
+        }
+        for i in 0..cache.count {
+            if cache.slots[i] == slot {
+                if i != 0 {
+                    cache.slots.swap(0, i);
+                    cache.shadows.swap(0, i);
+                }
+                return cache.shadows[0].as_ref().map(std::rc::Rc::clone);
+            }
+        }
+        let shadow = SHADOWS.read().unwrap_or_else(|e| e.into_inner()).get(slot as usize)?.clone()?;
+        let rc = std::rc::Rc::new(shadow);
+        let limit = cache.count.min(7);
+        if cache.count < 8 {
+            cache.count += 1;
+        }
+        for j in (1..=limit).rev() {
+            cache.slots[j] = cache.slots[j - 1];
+            cache.shadows.swap(j - 1, j);
+        }
+        cache.slots[0] = slot;
+        cache.shadows[0] = Some(std::rc::Rc::clone(&rc));
+        Some(rc)
+    })
+}
+
 /// The host copy object of the buffer that holds `address`, a piece's
 /// address (`crate::shadow` `found`, before anything else); None outside the
 /// range or in a slot with no buffer.
+#[cfg(feature = "diagnostics")]
 #[track_caller]
 pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
     if !holds(address, 1) {

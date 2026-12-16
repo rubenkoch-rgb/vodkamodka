@@ -149,9 +149,11 @@ pub const SWITCHES: &[&str] = &[
     "LARP_INPUT_CASTS",
     "LARP_INTERP_HIGH_HALF",
     "LARP_JOINED_TABLES",
+    "LARP_JOIN_EDGES",
     "LARP_LIGHTING_GATES",
     "LARP_LOCAL_INPUTS",
     "LARP_LOCAL_LANE_READS",
+    "LARP_LOOP_EXIT",
     "LARP_LOOP_LIGHTING_GATES",
     "LARP_LOOP_REPORT",
     "LARP_LOOP_SHAPE",
@@ -193,8 +195,9 @@ pub const SWITCHES: &[&str] = &[
 pub(crate) fn paired_shadows() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        !std::env::var("LARP_PAIRED_SHADOWS")
-            .is_ok_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+        // vodkamodka: off unless asked for (`=1`): the sun's tiled shadows as VODKA 0.7.1 ran them.
+        std::env::var("LARP_PAIRED_SHADOWS")
+            .is_ok_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
     })
 }
 

@@ -6,6 +6,7 @@ import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import { launcherScript, modules, statements } from './launcher-source.mjs'
 import {
+  upscalingTabFields, titleSwitchOff,
   launchFields, dualsenseFields, advancedEngineFields, graphicsTabFields, friendlyDescriptions, allowsNative, renderDimensions, segmentedTitleControls,
   advancedGroups, runtimeHighlights, keybindGroups, sprintModeOptions, promptStyleOptions, autoCenterOptions, autoPadLayoutControl, pathsReady,
 } from '../src/controls.ts'
@@ -32,6 +33,7 @@ test('Windows display language, regional aliases and manual overrides', async ()
     ['zh-HK', 'zh-TW'], ['zh-Hans-HK', 'zh-CN'], ['zh-Hant', 'zh-TW'], ['xx', 'en'],
   ]) assert.equal(systemLocale([tag]), expected)
   assert.equal(systemLocale(['?', 'ko-KR']), 'ko')
+  assert.equal(systemLocale(['ja-JP']), 'ja')
   assert.equal(await setLanguage('auto', 'ar-EG'), 'auto')
   assert.deepEqual(document.documentElement, { lang: 'ar', dir: 'rtl' })
   assert.match(t('Play'), /\p{Script=Arabic}/u)
@@ -82,6 +84,33 @@ test('DLSS preview follows the output resolution on both profiles', () => {
   assert.equal(renderDimensions('series-x', 'default', 'native', 'dlss', true), '3840×2160')
   assert.equal(renderDimensions('series-s', 'default', 'performance', 'fsr', true), '960×544')
   assert.equal(renderDimensions('series-s', 'default', 'performance', 'off', true), '')
+})
+
+test('rendering thread choices save numeric overrides and return to Auto', async () => {
+  const key = 'subrenderWorkers'
+  const field = launchFields.find(f => f.key === key)
+  assert.deepEqual(field.choices.map(([id]) => id), ['0', '5', '6', '7', '8'])
+  const names = ['renderLaunchFieldRow', 'getFieldDimState', 'launchChoiceLabel', 'isLaunchModified',
+    'handleLaunchInput', 'setLaunchOptionValue']
+  const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+  const config = { launch: { [key]: 0 } }
+  const state = {
+    config, boot: { defaultLaunch: { ...config.launch } }, launchFields, dualsenseFields,
+    getLanguage, t, esc, tx: (...args) => esc(t(...args)), icons: {}, HTMLInputElement: class {},
+    isNvidiaGpu: () => false, settingValue: () => 'default', refreshSettingsViewPreservingFocus() {},
+    saveConfig: async () => {},
+  }
+  runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
+  for (const code of ['en', ...languages]) {
+    await setLanguage(code, null)
+    for (const value of ['5', '6', '7', '8', '0']) {
+      state.handleLaunchInput({ value, reportValidity: () => true }, key)
+      assert.equal(config.launch[key], Number(value))
+      assert.equal(state.isLaunchModified(key), value !== '0')
+      const label = t(value === '0' ? 'Auto' : value)
+      assert.ok(state.renderLaunchFieldRow(field).includes(`<option value="${value}" selected>${esc(label)}</option>`), code)
+    }
+  }
 })
 
 test('PlayStation input uses one localized select and preserves effects while SDL is selected', async () => {
@@ -143,6 +172,50 @@ test('PlayStation input uses one localized select and preserves effects while SD
   }
 })
 
+test('HDR UI brightness has its own localized selector with Auto (150) and explicit nit values', async () => {
+  const key = 'hdr_paper_white'
+  const label = 'HDR UI brightness'
+  const description = 'Paper white in nits for the separate HUD plane and VODKA overlays in HDR10.'
+  const choices = ['80', '100', '120', '150', '180', '203', '250', '300', '350', '400', '450', '500']
+  const def = { key, label, description, choices, defaultDetail: '150', launchOnly: false, advanced: false }
+  assert.equal(graphicsTabFields.filter(k => k === key).length, 1)
+  assert.equal(graphicsTabFields[graphicsTabFields.indexOf('hdr') + 1], key)
+  const settings = read('../../crates/larp-game/src/settings.rs')
+  for (const text of [key, label, description]) assert.ok(settings.includes(JSON.stringify(text)), text)
+
+  const main = ts.createSourceFile('main.ts', read('../src/main.ts'), ts.ScriptTarget.Latest, true)
+  const names = ['renderTitleSettingRow', 'getFieldDimState', 'displayChoice', 'isTitleModified', 'settingValue', 'formatChoiceLabel']
+  const declarations = main.statements.filter(node =>
+    (ts.isVariableStatement(node) && node.declarationList.declarations.some(d => d.name.getText() === 'TITLE_CASE')) ||
+    (ts.isFunctionDeclaration(node) && names.includes(node.name?.text)))
+  const state = {
+    config: { launch: {} }, values: { hdr: 'off' }, pendingSettingWrites: {}, isNvidiaGpu: () => false,
+    friendlyDescriptions, segmentedTitleControls, titleSwitchOff, isBinarySwitchDef, icons: {},
+    t, esc, tx: (...args) => esc(t(...args)),
+  }
+  runInNewContext(ts.transpileModule(declarations.map(node => node.getText()).join('\n'), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText, state)
+  for (const code of ['en', ...languages]) {
+    await setLanguage(code, null)
+    if (code !== 'en') {
+      assert.notEqual(t(label), label, code)
+      assert.notEqual(t(description), description, code)
+    }
+    for (const selected of ['default', '150', '203', '500']) {
+      state.values[key] = selected
+      const html = state.renderTitleSettingRow(def)
+      assert.ok(html.includes(esc(t(label))) && html.includes(esc(t(description))), code)
+      assert.match(html, /<select [^>]*data-setting="hdr_paper_white">/)
+      const options = [...html.matchAll(/<option value="([^"]+)"( selected)?>([^<]*)<\/option>/g)]
+      assert.deepEqual(options.map(([, value]) => value), ['default', ...choices], code)
+      assert.equal(options[0][3], esc(t('Auto ({0})', '150')), code)
+      assert.deepEqual(options.filter(option => option[2]).map(option => option[1]), [selected], code)
+      assert.equal(state.values.hdr, 'off')
+    }
+  }
+})
+
 test('Graphics groups the F9 size with its switch and translates both the label and hint', async () => {
   assert.equal(graphicsTabFields.filter(key => key === 'panel_scale').length, 1)
   assert.equal(graphicsTabFields[graphicsTabFields.indexOf('perfOverlay') + 1], 'panel_scale')
@@ -150,6 +223,50 @@ test('Graphics groups the F9 size with its switch and translates both the label 
     const catalog = (await import('../src/locales/' + code + '.ts')).default
     assert.ok(catalog['Performance overlay size'], code)
     assert.ok(catalog[friendlyDescriptions.panel_scale]?.includes('F9'), code)
+  }
+})
+
+test('Frame Warp and reach show localized requirements and preserve degree choices', async () => {
+  const warp = { key: 'frame_warp', label: 'Reflex 2 Frame Warp' }
+  const reach = { key: 'frame_warp_reach', label: 'Frame Warp reach', defaultDetail: '1.9', choices: ['1.0', '1.5', '1.9', '2.5', '3.0', '4.0'] }
+  assert.equal(upscalingTabFields[upscalingTabFields.indexOf(warp.key) + 1], reach.key)
+  const names = ['renderTitleSettingRow', 'getFieldDimState', 'formatChoiceLabel']
+  const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+  const values = { upscaler: 'fsr', frame_generation: '2x' }
+  const value = key => values[key] ?? 'default'
+  const state = {
+    config: { launch: {} }, isNvidiaGpu: () => true, settingValue: value, displayChoice: value,
+    isTitleModified: () => false, isBinarySwitchDef: () => false, percentageKeys: new Set(),
+    titleSwitchOff, segmentedTitleControls, friendlyDescriptions, TITLE_CASE: {}, icons: {},
+    t, esc, tx: (...args) => esc(t(...args)), renderSwitch,
+  }
+  runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
+  const hint = 'Frame Warp with Frame Generation requires DLSS Frame Generation.'
+  for (const code of languages) {
+    await setLanguage(code, null)
+    values.frame_generator = 'xess'
+    const blocked = state.renderTitleSettingRow(warp)
+    assert.match(blocked, /data-title-switch="frame_warp"[^>]* disabled>/, code)
+    assert.notEqual(t(hint), hint, code)
+    assert.ok(blocked.includes(esc(t(hint))) && t(hint).includes('DLSS'), code)
+
+    values.frame_generator = 'dlss'
+    const enabled = state.renderTitleSettingRow(warp)
+    assert.doesNotMatch(enabled, /data-title-switch="frame_warp"[^>]* disabled>/, code)
+    const description = t(friendlyDescriptions.frame_warp)
+    assert.notEqual(description, friendlyDescriptions.frame_warp, code)
+    assert.ok(enabled.includes(esc(description)), code)
+    for (const term of ['RTX', 'nvngx_latewarp.dll', 'DLSS', 'FSR', 'XeSS']) assert.ok(description.includes(term), code)
+
+    values.frame_warp = 'on'
+    const row = state.renderTitleSettingRow(reach)
+    assert.ok(row.includes(esc(t(reach.label))), code)
+    const help = t(friendlyDescriptions.frame_warp_reach)
+    assert.notEqual(help, friendlyDescriptions.frame_warp_reach, code)
+    assert.ok(row.includes(esc(help)) && help.includes('NGX') && /1[.,]9°/.test(help), code)
+    assert.ok(row.includes(esc(t('Auto ({0})', '1.9'))), code)
+    for (const choice of reach.choices) assert.ok(row.includes('<option value="' + choice + '">'), code)
+    delete values.frame_warp
   }
 })
 
@@ -628,6 +745,35 @@ function keyboardFixture() {
   runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
   return state
 }
+
+test('Map / View stays rebindable and explains the camera shortcuts in every language', async () => {
+  const actions = keybindGroups.flatMap(group => group.actions)
+  const view = actions.find(action => action.key === 'View')
+  const down = actions.find(action => action.key === 'DpadDown')
+  assert.equal(view.label, 'Map / View')
+  assert.equal(view.pad, 'View')
+  assert.match(view.description, /View button.*open the map.*Quick Navigation.*D-Pad Down.*Space.*F7.*first-person/)
+  const runtime = read('../../crates/larp-hle/src/modules/gameinput/mnk.rs').replaceAll('\r\n', '\n')
+  for (const [row, binding] of [[view, 'V'], [down, 'Down']]) {
+    const meta = runtime.split('\n').find(line => line.includes('ControlMeta { key: "' + row.key + '"'))
+    assert.ok(meta.includes(row.label) && meta.includes(row.description) && meta.includes('default_text: "' + binding + '"'))
+    assert.ok(runtime.includes('\n' + row.key + ' = ' + binding + '\n'))
+  }
+  const state = keyboardFixture()
+  state.formatKeyLabel = String
+  state.bindingsState.keys = { View: ['V'] }
+  for (const code of ['en', ...languages]) {
+    await setLanguage(code, null)
+    const html = state.renderKeybindsTab()
+    assert.match(html, /data-kb-capture="View"[^>]*>V<\/button>/, code)
+    for (const text of [view.label, view.description, down.description]) {
+      if (code !== 'en') assert.notEqual(t(text), text, code)
+      assert.ok(html.includes(esc(t(text))), code)
+    }
+    assert.match(t(view.description), /Space.*F7/, code)
+    assert.match(t(down.description), /Space/, code)
+  }
+})
 
 test('on-foot layout is a single localized switch reflecting the saved preference', async () => {
   const state = keyboardFixture()

@@ -62,6 +62,10 @@ struct Opt {
 }
 
 impl Opt {
+    fn env_name(&self) -> Option<&'static str> {
+        env_name(self.def)
+    }
+
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
         self.env
@@ -88,6 +92,7 @@ impl Opt {
         match pick {
             None if self.def.target == Target::FirstPersonFov => "Game default".to_owned(),
             Some(i) if self.def.target == Target::FirstPersonFov => format!("{} deg", self.def.choices[i].text),
+            Some(i) if self.def.target == Target::HdrPaperWhite => format!("{} nits", self.def.choices[i].text),
             Some(i) if matches!(self.def.target, Target::Upscaler) && self.def.choices[i].text == "off" => {
                 "Game Default (TAAU)".to_owned()
             }
@@ -142,6 +147,36 @@ pub fn first_person_fov() -> Option<f32> {
     (degrees != 0).then_some(f32::from(degrees))
 }
 
+// The F10 time of day: 0 none, else the hour + 1; and how often it was asked, so the
+// weather thread sets the clock once per change (`apps/larp` `gameclock`).
+static TIME_OF_DAY: AtomicU8 = AtomicU8::new(0);
+static TIME_OF_DAY_ASKED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The hour last chosen in F10 (None: the game's own clock) and a counter that moves with
+/// every choice.
+pub fn time_of_day() -> (Option<u8>, u32) {
+    let hour = TIME_OF_DAY.load(Ordering::Relaxed);
+    ((hour != 0).then(|| hour - 1), TIME_OF_DAY_ASKED.load(Ordering::Relaxed))
+}
+
+// The menu writes only the choice. The weather thread owns all game memory changes.
+static RAIN_FIX: AtomicU8 = AtomicU8::new(0);
+static RAIN_HOOK: AtomicBool = AtomicBool::new(false);
+
+/// None follows the launcher, so its environment value never locks F10.
+pub fn rain_fix() -> Option<bool> {
+    match RAIN_FIX.load(Ordering::Relaxed) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+/// Called once during startup, after the weather update hook is ready.
+pub fn set_rain_hook_available() {
+    RAIN_HOOK.store(true, Ordering::Relaxed);
+}
+
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -188,9 +223,16 @@ fn parse_scale_env(text: &str, min: f64, max: f64) -> Option<f64> {
     (v.is_finite() && (min..=max).contains(&v)).then_some(v)
 }
 
+fn env_name(s: &Setting) -> Option<&'static str> {
+    if s.target == Target::HdrPaperWhite && let Some((name, _)) = larp_gpu::hdr::paper_white_env() {
+        return Some(name);
+    }
+    s.env
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
-    let var = s.env?;
+    let var = env_name(s)?;
     let text = std::env::var(var).ok()?;
     let value = match s.target {
         Target::UpscalerScale => text
@@ -227,7 +269,10 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         },
         // One of the option's own values, by its text.
         Target::Reflex | Target::AntiLag => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
-        Target::FrameWarp => larp_gpu::framewarp::Mode::parse(&text).map(|m| f64::from(m as u8)),
+        // `frame_warp` is intentionally settings-only (`env: None`).
+        Target::FrameWarp => None,
+        // Degrees, using the exact same parse + clamp policy as `larp_gpu::framewarp`.
+        Target::FrameWarpReach => larp_gpu::framewarp::parse_reach_env(&text).map(f64::from),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three.
         Target::FrameGeneration => match text.trim() {
@@ -261,10 +306,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             }
             _ => None,
         },
-        Target::FirstPersonFov | Target::NeuralRendering | Target::NeuralRenderingScale => None,
+        Target::FirstPersonFov | Target::TimeOfDay | Target::NeuralRendering | Target::NeuralRenderingScale | Target::RainFix => None,
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::PanelScale => parse_panel_scale_env(&text),
+        Target::HdrPaperWhite => larp_gpu::hdr::paper_white_env().map(|(_, nits)| f64::from(nits)),
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -289,6 +335,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameWarp => larp_gpu::framewarp::set_mode(larp_gpu::framewarp::Mode::from_u8(
             value.unwrap_or(0.0) as u8,
         )),
+        Target::FrameWarpReach => larp_gpu::framewarp::set_reach(value.map(|v| v as f32)),
         Target::FrameGeneration => {
             larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
@@ -303,6 +350,10 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::FirstPersonFov => FIRST_PERSON_FOV.store(value.unwrap_or(0.0) as u8, Ordering::Relaxed),
+        Target::TimeOfDay => {
+            TIME_OF_DAY.store(value.map_or(0, |h| h as u8 + 1), Ordering::Relaxed);
+            TIME_OF_DAY_ASKED.fetch_add(1, Ordering::Relaxed);
+        }
         // Read once, at the first translation; the aim vignette by `apps/larp` through
         // [`screen_effect_kept`].
         Target::ScreenEffect(effect) => {
@@ -318,8 +369,10 @@ fn ours(target: Target, value: Option<f64>) {
         // Borderless fullscreen by default unless windowed is chosen.
         Target::DisplayMode => larp_gpu::ask_display_mode(value.is_none_or(|v| v >= 0.5)),
         Target::Hdr => larp_gpu::hdr::ask_hdr(value.is_some_and(|v| v >= 0.5)),
+        Target::HdrPaperWhite => larp_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
+        Target::RainFix => RAIN_FIX.store(value.map_or(0, |v| if v == 0.0 { 1 } else { 2 }), Ordering::Relaxed),
         Target::PanelScale => larp_gpu::overlay::ask_panel_scale((value.unwrap_or(1.0) * 100.0).round() as u32),
         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
@@ -329,9 +382,13 @@ fn ours(target: Target, value: Option<f64>) {
 /// for the menu, empty with nothing to say.
 fn ours_status(target: Target) -> String {
     match target {
+        Target::RainFix if !RAIN_HOOK.load(Ordering::Relaxed) => {
+            "Rain Fix unavailable. Requires the weather hook for build 1.0.2.1.".into()
+        }
+        Target::RainFix => String::new(),
         Target::Reflex => larp_gpu::reflex::status(),
-        Target::FrameWarp => larp_gpu::framewarp::status(),
         Target::AntiLag => larp_gpu::antilag::status(),
+        Target::FrameWarp | Target::FrameWarpReach => larp_gpu::framewarp::status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening | Target::Sharpener => larp_gpu::sharpen::status(),
@@ -340,11 +397,12 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::DisplayMode => larp_gpu::display_mode_status(),
-        Target::Hdr => larp_gpu::hdr::status(),
+        Target::Hdr | Target::HdrPaperWhite => larp_gpu::hdr::status(),
         Target::CrowdDensity => crate::population::crowd_status(),
         Target::TrafficDensity => crate::population::traffic_status(),
         Target::FirstPerson
         | Target::FirstPersonFov
+        | Target::TimeOfDay
         | Target::ScreenEffect(_)
         | Target::DrawScale
         | Target::PanelScale
@@ -534,7 +592,7 @@ fn install(path: PathBuf, file: file::File, opts: Vec<Opt>) {
         .filter_map(|o| {
             o.env
                 .as_ref()
-                .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.def.env.unwrap_or_default()))
+                .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.env_name().unwrap_or_default()))
         })
         .collect();
     println!(
@@ -558,7 +616,7 @@ fn install(path: PathBuf, file: file::File, opts: Vec<Opt>) {
     );
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
         let given = match &o.env {
-            Some((_, v)) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
+            Some((_, v)) => format!("{} from {}", o.number(*v), o.env_name().unwrap_or_default()),
             None => "the title's own, its saved setting".to_owned(),
         };
         println!("resolution     the title's output size this run: {given}");
@@ -745,6 +803,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Reflex
             | Target::FrameWarp
             | Target::AntiLag
+            | Target::FrameWarpReach
             | Target::Upscaler
             | Target::Sharpening
             | Target::Sharpener
@@ -756,13 +815,16 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::FirstPersonFov
+            | Target::TimeOfDay
             | Target::ScreenEffect(_)
             | Target::DisplayMode
             | Target::Hdr
+            | Target::HdrPaperWhite
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
-            | Target::PanelScale => None,
+            | Target::PanelScale
+            | Target::RainFix => None,
         }
     }
 }
@@ -786,6 +848,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Reflex
             | Target::FrameWarp
             | Target::AntiLag
+            | Target::FrameWarpReach
             | Target::Upscaler
             | Target::Sharpening
             | Target::Sharpener
@@ -797,13 +860,16 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::FirstPersonFov
+            | Target::TimeOfDay
             | Target::ScreenEffect(_)
             | Target::DisplayMode
             | Target::Hdr
+            | Target::HdrPaperWhite
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
-            | Target::PanelScale => {}
+            | Target::PanelScale
+            | Target::RainFix => {}
         }
     }
 }
@@ -881,6 +947,8 @@ pub unsafe fn applying(block: *mut u8) {
     // when no launcher settings override is active.
     // SAFETY: block is BLOCK_SIZE bytes and contains this field at +0x230.
     let strength = unsafe { block.add(0x230).cast::<u32>().read_unaligned() };
+    // SAFETY: as above, the whole block is readable.
+    unsafe { dump_block(block) };
     crate::modules::gameinput::set_feedback_strength(strength);
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
@@ -888,11 +956,15 @@ pub unsafe fn applying(block: *mut u8) {
     s.applied = true;
     let draw_scale = draw_scale_value(&s.opts);
     let mut ours = Vec::new();
+    let mut titles = Vec::new();
     for o in &mut s.opts {
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
+        if first && matches!(o.def.target, Target::Field { .. }) {
+            titles.push(format!("{}={}", o.def.key, o.number(was)));
+        }
         match o.written() {
             None => {
                 if first
@@ -934,6 +1006,13 @@ pub unsafe fn applying(block: *mut u8) {
     // SAFETY: the caller's block, writable.
     unsafe { ui_layout(block, first) };
     if first {
+        // What "default" means for each field of the block in this run: the
+        // console model's preset as the title filled it in, before ours.
+        tracing::info!(
+            console = larp_gpu::console::current().name(),
+            "settings: the title's own values at its first apply: {}",
+            titles.join(", ")
+        );
         println!(
             "settings       the title's first settings apply: {}",
             if ours.is_empty() {
@@ -942,6 +1021,38 @@ pub unsafe fn applying(block: *mut u8) {
                 format!("ours put in: {}", ours.join(", "))
             }
         );
+    }
+}
+
+/// `LARP_SETTINGS_DUMP=<file>`: the block the title makes current at its first apply,
+/// before ours go in, as hex lines of 16 bytes (`+offset: bytes`) into that file. Once a run.
+///
+/// # Safety
+/// `block` must be a readable settings block of [`BLOCK_SIZE`] bytes.
+unsafe fn dump_block(block: *const u8) {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(path) = std::env::var_os("LARP_SETTINGS_DUMP").filter(|p| !p.is_empty()) else {
+        return;
+    };
+    if DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: the caller's block, BLOCK_SIZE bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(block, BLOCK_SIZE) };
+    let mut text = String::new();
+    for (i, line) in bytes.chunks(16).enumerate() {
+        text.push_str(&format!("+{:04x}:", i * 16));
+        for b in line {
+            text.push_str(&format!(" {b:02x}"));
+        }
+        text.push('\n');
+    }
+    match std::fs::write(&path, text) {
+        Ok(()) => tracing::info!(
+            file = %std::path::Path::new(&path).display(),
+            "settings block dumped (LARP_SETTINGS_DUMP)"
+        ),
+        Err(e) => tracing::warn!("LARP_SETTINGS_DUMP: {e}"),
     }
 }
 
@@ -1272,6 +1383,32 @@ mod tests {
     }
 
     #[test]
+    fn frame_warp_and_its_reach_are_live_picture_options() {
+        let picture: Vec<_> = SETTINGS
+            .iter()
+            .filter(|s| s.page == larp_game::settings::Page::Picture && !s.at_launch() && !s.ini_only())
+            .map(|s| s.key)
+            .collect();
+        assert!(picture.contains(&"frame_warp") && picture.contains(&"frame_warp_reach"));
+        let text = file::default_text();
+        assert!(text.contains("frame_warp = default\n") && text.contains("frame_warp_reach = default\n"));
+        let warp = SETTINGS.iter().find(|d| d.target == Target::FrameWarp).unwrap();
+        assert_eq!(warp.when, When::Now);
+        assert_eq!(parse(warp, "on"), Some(Some(1)));
+        let reach = SETTINGS.iter().find(|d| d.target == Target::FrameWarpReach).unwrap();
+        assert_eq!(reach.when, When::Now);
+        assert_eq!(parse(reach, "default"), Some(None));
+        assert_eq!(parse(reach, "1.9"), Some(Some(2)));
+        assert_eq!(parse(reach, "2.50"), Some(Some(3)));
+        assert_eq!(parse(reach, "2.2"), None);
+        let file = file::File::parse("[picture]\nframe_warp_reach = 3.0\n");
+        let mut opts = options(Path::new("settings.ini"), &file);
+        let opt = opts.iter_mut().find(|o| o.def.target == Target::FrameWarpReach).unwrap();
+        opt.env = None;
+        assert_eq!(opt.written(), Some(3.0));
+    }
+
+    #[test]
     fn panel_scale_env_takes_a_percent_or_a_factor_within_bounds() {
         let def = SETTINGS.iter().find(|d| d.target == Target::PanelScale).unwrap();
         assert_eq!(parse(def, "50%"), None);
@@ -1582,10 +1719,11 @@ mod tests {
         assert_eq!(def.key, "neural_rendering_scale");
         assert_eq!(def.target.layer_default(), Some("100%"));
         assert_eq!(def.choices[0].text, "100%", "left at default, the model works at full size");
-        for (text, scale) in [("100%", 1.0), ("75%", 0.75), ("50%", 0.5)] {
+        for (text, scale) in [("100%", 1.0), ("75%", 0.75), ("50%", 0.5), ("25%", 0.25)] {
             let pick = parse(def, text).unwrap().expect("one of the choices");
             assert_eq!(def.choices[pick].value, scale);
         }
         assert_eq!(parse(def, "0.75").unwrap(), Some(1), "a number names its choice too");
+        assert_eq!(parse(def, "0.25"), Some(Some(3)));
     }
 }

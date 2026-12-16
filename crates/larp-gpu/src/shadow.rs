@@ -89,7 +89,7 @@ pub(crate) struct Shadow {
     verified: Mutex<Vec<u64>>,
     /// Clean spans `(from, to) -> (guarded, asked_at, region_epoch)` for O(1)
     /// skip checks without scanning `copied`.
-    clean_spans: Mutex<std::collections::HashMap<(usize, usize), (bool, u64, u64)>>,
+    clean_spans: Mutex<crate::host::FastMap<(usize, usize), (bool, u64, u64)>>,
     /// Whether the memory is write-watched: unknown, yes, no, or guarded view.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -3531,11 +3531,9 @@ impl Shadow {
     fn update_free(&self, from: usize, to: usize) -> usize {
         let mode = self.watched.load(Ordering::Relaxed);
         if mode != NOT_WATCHED {
-            let cached = {
-                let spans = self.clean_spans.lock().unwrap_or_else(|e| e.into_inner());
-                spans.get(&(from, to)).copied()
-            };
-            if let Some((is_guarded, last_asked, prev_ep)) = cached {
+            let mut spans = self.clean_spans.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = spans.get_mut(&(from, to)) {
+                let (is_guarded, last_asked, prev_ep) = *entry;
                 let still_clean = if is_guarded && mode == WATCHED_GUARDED {
                     crate::watch::clean_guarded_or_journal(from, to, last_asked, Some(prev_ep))
                 } else if !is_guarded && mode == 1 {
@@ -3544,10 +3542,8 @@ impl Shadow {
                     None
                 };
                 if let Some(new_ep) = still_clean {
-                    if new_ep != prev_ep {
-                        let mut spans = self.clean_spans.lock().unwrap_or_else(|e| e.into_inner());
-                        spans.insert((from, to), (is_guarded, last_asked, new_ep));
-                    }
+                    entry.2 = new_ep;
+                    drop(spans);
                     #[cfg(feature = "diagnostics")]
                     {
                         use crate::copystat::{C, add};
@@ -3559,6 +3555,7 @@ impl Shadow {
                 }
             }
 
+            drop(spans);
             let skip = cold_skip();
             let mut marks = Vec::new();
             #[cfg(feature = "diagnostics")]
@@ -4766,9 +4763,15 @@ pub(crate) fn owned_sends_waiting() -> bool {
 /// arenas they were cut from are used again once that submission has
 /// finished.
 pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
+    owned_sends_swap(number, Vec::new())
+}
+
+/// Leave an empty allocation for producers while the submitter records this drain.
+pub(crate) fn owned_sends_swap(number: u64, empty: Vec<OwnedSend>) -> Vec<OwnedSend> {
+    debug_assert!(empty.is_empty());
     let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
     OWNED_WAITING.store(false, Ordering::Release);
-    let sends = std::mem::take(&mut s.sends);
+    let sends = std::mem::replace(&mut s.sends, empty);
     for send in &sends {
         s.staging.taken(send.arena, number);
         objdirect::taken(&send.copy, number);
@@ -4877,8 +4880,24 @@ pub(crate) fn try_find_with_span(
 ) -> Result<Option<(Arc<Shadow>, u64, u64, u64)>, UploadUnavailable> {
     let Some(end) = address.checked_add(len.max(1)) else { return Ok(None) };
     if crate::pieces::holds(address, len) {
-        return Ok(crate::pieces::answer(address)
-            .map(|s| (s, address, address.saturating_add(1), end)));
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            return Ok(crate::pieces::answer_rc(address).map(|rc| {
+                let s = Arc::clone(&rc);
+                let from = s.start;
+                let span_end = from.saturating_add(s.len);
+                if from <= address && end <= span_end {
+                    (s, from, span_end, span_end)
+                } else {
+                    (s, address, address.saturating_add(1), end)
+                }
+            }));
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            return Ok(crate::pieces::answer(address)
+                .map(|s| (s, address, address.saturating_add(1), end)));
+        }
     }
     #[cfg(feature = "diagnostics")]
     if crate::pager::in_arena(address as usize, 1) {
@@ -4939,6 +4958,9 @@ pub(crate) fn try_found(address: u64, len: u64) -> Result<Option<Found>, UploadU
     let Some(end) = address.checked_add(len.max(1)) else { return Ok(None) };
     // A piece's address (`crate::pieces`): its buffer's host copy object.
     if crate::pieces::holds(address, len) {
+        #[cfg(not(feature = "diagnostics"))]
+        return Ok(crate::pieces::answer_rc(address).map(Found::Kept));
+        #[cfg(feature = "diagnostics")]
         return Ok(crate::pieces::answer(address).map(Found::Shared));
     }
     // An address of the streaming allocator's arena reaching the card with

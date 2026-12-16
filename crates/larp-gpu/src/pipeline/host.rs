@@ -100,6 +100,84 @@ impl Default for GraphicsState {
     }
 }
 
+/// Recent live stream states per creation thread, most recent first.
+/// Keep a few strong references even if replay already supplied the
+/// pending pipeline and the live creation drops its state immediately.
+const RECENT_STATES: usize = 8;
+
+impl GraphicsState {
+    pub(super) fn share_stream(self) -> Arc<Self> {
+        thread_local! {
+            static RECENT: std::cell::RefCell<Vec<Arc<GraphicsState>>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        // Bound the variable part of the retained states as well. Larger
+        // layouts still go through normal pipeline creation.
+        if self.inputs.len() > 32 || self.names.iter().any(|name| name.as_bytes().len() > 64) {
+            return Arc::new(self);
+        }
+        RECENT.with_borrow_mut(|recent| {
+            if let Some(i) = recent.iter().position(|state| self.same_state(state)) {
+                recent[..=i].rotate_right(1);
+                return Arc::clone(&recent[0]);
+            }
+            let state = Arc::new(self);
+            if recent.len() == RECENT_STATES {
+                recent.pop();
+            }
+            recent.insert(0, Arc::clone(&state));
+            state
+        })
+    }
+
+    fn same_state(&self, other: &Self) -> bool {
+        // Compare decoded fields, ignoring padding and the addresses of
+        // owned names. Preserve the float bits, including signed zero.
+        let raster = |r: D3D12_RASTERIZER_DESC| {
+            (
+                r.DepthBiasClamp.to_bits(),
+                r.SlopeScaledDepthBias.to_bits(),
+                D3D12_RASTERIZER_DESC {
+                    DepthBiasClamp: 0.0,
+                    SlopeScaledDepthBias: 0.0,
+                    ..r
+                },
+            )
+        };
+        let input = |e: &D3D12_INPUT_ELEMENT_DESC| D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: PCSTR::null(),
+            ..*e
+        };
+        let Self {
+            blend,
+            sample_mask,
+            rasterizer,
+            depth,
+            depth_bounds,
+            inputs,
+            names,
+            strip_cut,
+            topology,
+            targets,
+            depth_format,
+            samples,
+            described: _,
+        } = self;
+        *sample_mask == other.sample_mask
+            && *topology == other.topology
+            && *targets == other.targets
+            && *depth_format == other.depth_format
+            && *samples == other.samples
+            && *strip_cut == other.strip_cut
+            && *depth_bounds == other.depth_bounds
+            && *depth == other.depth
+            && raster(*rasterizer) == raster(other.rasterizer)
+            && *blend == other.blend
+            && *names == other.names
+            && inputs.iter().map(input).eq(other.inputs.iter().map(input))
+    }
+}
+
 impl GraphicsState {
     /// Whether this pipeline draws depth-tested color world geometry that is
     /// safe to compile asynchronously on background workers while skipping
@@ -346,6 +424,40 @@ impl GraphicsState {
             self.targets,
             self.depth_format.0,
             self.samples
+        )
+    }
+
+    /// Only diagnostics builds use this text for draw notes and occlusion query reports.
+    /// Pipeline keys and blob names still use the full description in every build.
+    fn draw_state(&self, depth_bounds: bool) -> String {
+        if !cfg!(feature = "diagnostics") {
+            return String::new();
+        }
+        let (d, r, b) = (&self.depth, &self.rasterizer, &self.blend.RenderTarget[0]);
+        let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
+            format!(
+                "fail {} depth-fail {} pass {} func {}",
+                f.StencilFailOp.0, f.StencilDepthFailOp.0, f.StencilPassOp.0, f.StencilFunc.0
+            )
+        };
+        let bounds = if depth_bounds { " bounds true" } else { "" };
+        format!(
+            "depth {} write {} func {}{bounds}; stencil {} read {:#x} write {:#x} front [{}] back [{}]; cull {} front-ccw {}; blend {} src {} dst {} op {} mask {:#x}",
+            d.DepthEnable.as_bool(),
+            d.DepthWriteMask.0,
+            d.DepthFunc.0,
+            d.StencilEnable.as_bool(),
+            d.StencilReadMask,
+            d.StencilWriteMask,
+            face(&d.FrontFace),
+            face(&d.BackFace),
+            r.CullMode.0,
+            r.FrontCounterClockwise.as_bool(),
+            b.BlendEnable.as_bool(),
+            b.SrcBlend.0,
+            b.DestBlend.0,
+            b.BlendOp.0,
+            b.RenderTargetWriteMask
         )
     }
 
@@ -609,8 +721,8 @@ pub(crate) struct Stage {
     /// a pipeline that used a shader replacement (`Shader::unreplaced_translated`).
     pub(crate) fallback: bool,
     /// Whether it runs its translation with nothing promoted and no
-    /// replacement (`Shader::unpromoted_translated`) for the NVIDIA sun-tile
-    /// guard or a pipeline layout fallback.
+    /// replacement (`Shader::unpromoted_translated`) for the sun-tile
+    /// guard, a listed shader or a pipeline layout fallback.
     pub(crate) lean: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Arc<Plan>,
@@ -909,12 +1021,135 @@ pub(crate) struct HostPipeline {
 }
 
 /// The sun-tile depth pass and classifier can misclassify whole 16x16 tiles
-/// with promoted bindings on NVIDIA Ada. Select the unpromoted translation
-/// before building both the binding plan and the PSO. Shader hashes are
-/// stored as lowercase BLAKE3 prefixes by `shared_shader`.
-fn nvidia_lean_compute_guard(shaders: &[Arc<Shader>], host_nvidia: bool) -> bool {
+/// with promoted bindings on both NVIDIA and AMD GPUs (#2206, #2436, #2516).
+/// Select the unpromoted translation before building both the binding plan
+/// and the PSO. Shader hashes are stored as lowercase BLAKE3 prefixes by
+/// `shared_shader`.
+fn sun_tile_lean_compute_guard(shaders: &[Arc<Shader>]) -> bool {
     const SUN_TILE_HASHES: [&str; 2] = ["2f03a2df10503cef", "9991e29feaa26e3e"];
-    host_nvidia && matches!(shaders, [cs] if cs.stage == "compute" && SUN_TILE_HASHES.contains(&cs.hash.as_str()))
+    matches!(shaders, [cs] if cs.stage == "compute" && SUN_TILE_HASHES.contains(&cs.hash.as_str()))
+}
+
+/// Shader hashes from `LARP_LEAN_SHADERS` (issue #2171): a pipeline with any of
+/// them runs every stage unpromoted and unreplaced, like the NVIDIA sun-tile
+/// guard, on any GPU. The unpromoted translation is made on first use, so
+/// narrowing down a promoted-binding artifact needs no Prepare Shaders run,
+/// unlike `LARP_PROMOTE_BINDINGS=0`.
+fn lean_shader_list() -> &'static [String] {
+    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| {
+        // vodkamodka: with the switch unset, the programs this fork replaces by hand
+        // where the builds without the water and light faults run the translation
+        // (cloud density field, GI reprojection and sampling, material masks, water
+        // caustics and four more). `LARP_LEAN_SHADERS=none` empties the list.
+        const DEFAULT: &str = "0908c3a85098c08c,34fb51b8a0312e82,2dc364df5d3278b8,940c2635dc1312f4,\
+            f0c91b4d2578f5bf,6f225b641c5b0708,a25ed0e3d4d521ba,b1317a69b11072be,eae3498e6553afa8,0aa7934094794dbf";
+        let asked = std::env::var("LARP_LEAN_SHADERS").ok();
+        let list = match asked.as_deref().map(str::trim) {
+            Some(v) if v.eq_ignore_ascii_case("none") => Vec::new(),
+            Some(v) => parse_lean_shaders(Some(v)),
+            None => parse_lean_shaders(Some(DEFAULT)),
+        };
+        if !list.is_empty() {
+            tracing::info!(?list, "LARP_LEAN_SHADERS: these shaders run with unpromoted bindings");
+        }
+        list
+    })
+}
+
+/// The 16-digit hex hashes in `value`, separated by commas, semicolons or
+/// whitespace. A `0x` prefix and case are ignored; anything else is skipped
+/// with a warning.
+fn parse_lean_shaders(value: Option<&str>) -> Vec<String> {
+    let mut list = Vec::new();
+    for item in value.unwrap_or("").split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+        if item.is_empty() {
+            continue;
+        }
+        let hash = item.strip_prefix("0x").or_else(|| item.strip_prefix("0X")).unwrap_or(item).to_ascii_lowercase();
+        if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !list.contains(&hash) {
+                list.push(hash);
+            }
+        } else {
+            tracing::warn!(item, "LARP_LEAN_SHADERS: skipped, not a 16-digit shader hash");
+        }
+    }
+    list
+}
+
+/// Whether a pipeline with these shaders has a listed one (`lean_shader_list`).
+fn listed_lean(shaders: &[Arc<Shader>], list: &[String]) -> bool {
+    !list.is_empty() && shaders.iter().any(|s| list.iter().any(|h| *h == s.hash))
+}
+
+/// Why a new host pipeline runs its unpromoted translation, if it does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lean {
+    /// The sun-tile guard (every vendor).
+    SunTile,
+    /// A shader listed in `LARP_LEAN_SHADERS`.
+    Listed,
+}
+
+/// What [`HostPipeline::new`] builds with: the sun-tile guard first, then the list.
+fn lean_for(shaders: &[Arc<Shader>], list: &[String]) -> Option<Lean> {
+    if sun_tile_lean_compute_guard(shaders) {
+        Some(Lean::SunTile)
+    } else if listed_lean(shaders, list) {
+        Some(Lean::Listed)
+    } else {
+        None
+    }
+}
+
+/// Which stages of a pipeline run their translation with nothing promoted
+/// (`Shader::unpromoted_translated`): bit `i` for stage `i` of
+/// [`HostPipeline::build`]'s stages (the vertex or mesh stage first).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LeanStages(u8);
+
+impl LeanStages {
+    const NONE: Self = Self(0);
+    const ALL: Self = Self(u8::MAX);
+
+    /// Whether stage `i` runs unpromoted.
+    fn of(self, i: usize) -> bool {
+        i < 8 && self.0 & (1 << i) != 0
+    }
+
+    fn any(self) -> bool {
+        self.0 != 0
+    }
+
+    /// What to build next when the root signature still passes 64 DWORDs
+    /// with `self`, `promoted[i]` saying whether stage `i`'s promoted
+    /// translation has promotions to give up: one such stage at a time
+    /// (the first stage first, so a pixel stage keeps its promoted program
+    /// where that is enough), then every stage. A mesh pipeline links its
+    /// stages' signatures together, so it goes to every stage at once
+    /// (#2674: one pipeline 2 DWORDs over lost the promotions of both).
+    fn next(self, promoted: &[bool], mesh: bool) -> Self {
+        let singles = promoted.iter().enumerate().filter(|&(i, &p)| p && i < 8).map(|(i, _)| Self(1 << i));
+        let candidates: Vec<Self> = if mesh || promoted.len() < 2 {
+            vec![Self::ALL]
+        } else {
+            singles.chain(std::iter::once(Self::ALL)).collect()
+        };
+        match candidates.iter().position(|&c| c == self) {
+            Some(at) => candidates.get(at + 1).copied().unwrap_or(Self::ALL),
+            None if self == Self::NONE => candidates[0],
+            None => Self::ALL,
+        }
+    }
+}
+
+/// The root-budget retry of [`HostPipeline::build`]: with the root signature
+/// over 64 DWORDs (`over_budget`) under `lean`, the stages to build lean
+/// next, or `None` when no stage has promotions left to give up.
+fn root_budget_retry(lean: LeanStages, promoted: &[bool], mesh: bool, over_budget: bool) -> Option<LeanStages> {
+    let reducible = promoted.iter().enumerate().any(|(i, &p)| p && !lean.of(i));
+    (over_budget && reducible).then(|| lean.next(promoted, mesh))
 }
 
 /// Retry only an invalid layout that still has promotions to remove.
@@ -939,25 +1174,36 @@ impl HostPipeline {
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
-        let lean = nvidia_lean_compute_guard(shaders, larp_shader::emit::host_nvidia());
-        if lean {
+        let lean = lean_for(shaders, lean_shader_list());
+        if lean == Some(Lean::SunTile) {
             static LOGGED: std::sync::Once = std::sync::Once::new();
             LOGGED.call_once(|| {
-                tracing::info!(?shaders, "v0.7.3 NVIDIA sun-tile guard active: using unpromoted bindings");
+                tracing::info!(?shaders, "sun-tile guard active: using unpromoted bindings");
             });
         }
-        Self::build(shaders, g, quad, false, lean)
+        if lean == Some(Lean::Listed) {
+            // Once per listed shader: a shared vertex shader can be in thousands of pipelines.
+            static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            for s in shaders.iter().filter(|s| lean_shader_list().contains(&s.hash)) {
+                if !seen.contains(&s.hash) {
+                    seen.push(s.hash.clone());
+                    tracing::info!(?shaders, "LARP_LEAN_SHADERS: first pipeline with {} uses unpromoted bindings", s.hash);
+                }
+            }
+        }
+        Self::build(shaders, g, quad, false, if lean.is_some() { LeanStages::ALL } else { LeanStages::NONE })
     }
 
     /// With `fallback`, replaced stages run their translation instead; with
-    /// `lean`, every stage including a quad mask variant runs its translation with
-    /// nothing promoted.
+    /// `lean`, the stages it names (a quad mask variant included) run their
+    /// translation with nothing promoted.
     fn build(
         shaders: &[Arc<Shader>],
         g: Option<&GraphicsState>,
         quad: bool,
         fallback: bool,
-        lean: bool,
+        lean: LeanStages,
     ) -> Option<HostPipeline> {
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
@@ -1016,22 +1262,25 @@ impl HostPipeline {
             }
         }
         let can_fallback = !fallback
-            && !lean
+            && !lean.any()
             && stages.iter().any(|&(s, _, q)| !q && s.translated().is_some_and(|t| t.replaced));
-        for &(s, _, quad) in &stages {
-            translation(s, quad, fallback, lean)?;
+        for (i, &(s, _, quad)) in stages.iter().enumerate() {
+            translation(s, quad, fallback, lean.of(i))?;
         }
-        let mut dxils: Vec<Option<Arc<[u8]>>> =
-            stages.iter().map(|&(s, _, quad)| s.dxil_bytes_for(quad, fallback, lean)).collect();
+        let mut dxils: Vec<Option<Arc<[u8]>>> = stages
+            .iter()
+            .enumerate()
+            .map(|(i, &(s, _, quad))| s.dxil_bytes_for(quad, fallback, lean.of(i)))
+            .collect();
         if dxils.iter().any(Option::is_none) {
             tracing::warn!(?shaders, "host pipeline: shader DXIL unavailable");
             return None;
         }
         if let Some(ms) = mesh.filter(|_| dxils.len() == 2) {
-            let original = translation(ms, false, fallback, lean)?;
+            let original = translation(ms, false, fallback, lean.of(0))?;
             if !original.replaced && !ms.container.is_empty() {
                 let linked = larp_shader::emit::link_mesh(
-                    &ms.container, dxils[0].as_deref()?, dxils[1].as_deref()?, lean,
+                    &ms.container, dxils[0].as_deref()?, dxils[1].as_deref()?, lean.of(0),
                 );
                 match linked {
                     Ok(None) => {}
@@ -1042,9 +1291,9 @@ impl HostPipeline {
                         }
                         dxils[0] = Some(Arc::from(bytes));
                         let (ps, _, masked) = stages[1];
-                        let pixel = translation(ps, masked, fallback, lean)?;
+                        let pixel = translation(ps, masked, fallback, lean.of(1))?;
                         if !pixel.replaced && !ps.container.is_empty() {
-                            let mut compact = larp_shader::emit::link_pixel(&ps.container, masked, lean)
+                            let mut compact = larp_shader::emit::link_pixel(&ps.container, masked, lean.of(1))
                                 .map_err(|e| tracing::warn!(?shaders, %e, "pixel signature link failed")).ok()?;
                             let bytes = std::mem::take(&mut compact.dxil);
                             if compact != pixel.host {
@@ -1066,7 +1315,8 @@ impl HostPipeline {
         let host = host()?;
         let any_stage_stores = stages
             .iter()
-            .any(|&(s, _, quad)| translation(s, quad, fallback, lean).is_none_or(|t| t.stores));
+            .enumerate()
+            .any(|(i, &(s, _, quad))| translation(s, quad, fallback, lean.of(i)).is_none_or(|t| t.stores));
         // System root SRVs bound to the same GPU VA in every stage (the heap's
         // shifts/strides tables and the title-memory directory): when both
         // stages of a graphics pipeline declare one, share a single root
@@ -1081,8 +1331,8 @@ impl HostPipeline {
             compute.is_none()
                 && stages.len() >= 2
                 && is_shared_sys_srv(slot)
-                && stages.iter().all(|&(s, _, q)| {
-                    translation(s, q, fallback, lean).is_some_and(|tr| tr.host.root_srvs.contains(&slot))
+                && stages.iter().enumerate().all(|(i, &(s, _, q))| {
+                    translation(s, q, fallback, lean.of(i)).is_some_and(|tr| tr.host.root_srvs.contains(&slot))
                 })
         };
         let mut shared_sys_srvs: Vec<(u8, u32)> = Vec::new();
@@ -1096,11 +1346,12 @@ impl HostPipeline {
         // Where the driver keeps the static samplers (`super::samplers`).
         let mut places: Vec<u8> = Vec::new();
         let mut bound = Vec::new();
-        for &(shader, visibility, quad) in &stages {
-            let translated = translation(shader, quad, fallback, lean)?;
+        for (i, &(shader, visibility, quad)) in stages.iter().enumerate() {
+            let stage_lean = lean.of(i);
+            let translated = translation(shader, quad, fallback, stage_lean)?;
             let t = &translated.host;
             let stage_fallback =
-                fallback && !quad && !lean && shader.translated().is_some_and(|t| t.replaced);
+                fallback && !quad && !stage_lean && shader.translated().is_some_and(|t| t.replaced);
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
@@ -1117,11 +1368,11 @@ impl HostPipeline {
                 walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
                 heap_structures: !stage_fallback
-                    && !lean
+                    && !stage_lean
                     && crate::shader_replace::heap_structures(&shader.hash),
                 quad,
                 fallback: stage_fallback,
-                lean,
+                lean: stage_lean,
                 plan: translated.plan(),
             };
             let dwords = t.user_data_dwords();
@@ -1497,7 +1748,7 @@ impl HostPipeline {
             && mesh.is_none()
             && g.is_some_and(|g| g.topology.0 == RECTANGLES)
             && stages.first().is_some_and(|&(vs_shader, _, vs_quad)| {
-                let Some(vs_t) = translation(vs_shader, vs_quad, fallback, lean) else {
+                let Some(vs_t) = translation(vs_shader, vs_quad, fallback, lean.of(0)) else {
                     return false;
                 };
                 let ps_dxil = dxils.get(1).and_then(|o| o.as_deref());
@@ -1507,21 +1758,29 @@ impl HostPipeline {
             compute.is_none() && mesh.is_none() && !zero_gs_rect && g.is_some_and(|g| !g.inputs.is_empty());
         let flags = root_flags(compute.is_some(), mesh.is_some(), has_pixel, has_inputs, host.mesh_shaders());
         let root_dwords = root_param_dwords(&params);
-        let can_reduce = !lean && bound.iter().any(|stage| stage.translated().host.has_promotions());
+        let can_reduce = bound.iter().any(|stage| !stage.lean && stage.translated().host.has_promotions());
         if root_dwords > larp_shader::emit::ROOT_SIGNATURE_DWORDS
             && can_reduce
             && larp_shader::emit::root_budget_guard()
+            // Give up promotions one stage at a time before all of them.
+            && let promoted = stages
+                .iter()
+                .map(|&(s, _, q)| translation(s, q, fallback, false).is_some_and(|t| t.host.has_promotions()))
+                .collect::<Vec<bool>>()
+            && let Some(next) = root_budget_retry(lean, &promoted, mesh.is_some(), true)
         {
             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 tracing::warn!(
                     ?shaders,
                     root_dwords,
+                    ?lean,
+                    ?next,
                     "host root signature: its stages' parameters pass 64 DWORDs with promoted bindings, the pipeline \
-                     is made from the translations without them (said once)"
+                     is made again with the stages `next` names on their translations without them (said once)"
                 );
             }
-            return Self::build(shaders, g, quad, fallback, true);
+            return Self::build(shaders, g, quad, fallback, next);
         }
         if root_dwords > larp_shader::emit::ROOT_SIGNATURE_DWORDS {
             return refuse("root signature still exceeds 64 DWORDs", shaders);
@@ -1545,7 +1804,7 @@ impl HostPipeline {
                     samplers = samplers.len(),
                     "host root signature: retrying invalid layout without promotions"
                 );
-                return Self::build(shaders, g, quad, fallback, true);
+                return Self::build(shaders, g, quad, fallback, LeanStages::ALL);
             }
             Err(e) => {
                 tracing::warn!(
@@ -1553,7 +1812,7 @@ impl HostPipeline {
                     ?shaders,
                     root_dwords,
                     quad,
-                    lean,
+                    ?lean,
                     samplers = samplers.len(),
                     "host root signature: refused"
                 );
@@ -1572,7 +1831,7 @@ impl HostPipeline {
                 Self::build(shaders, g, quad, true, lean)
             } else if retry_lean(can_reduce, &error) {
                 tracing::warn!(%error, ?shaders, kind, root_dwords, quad, "host pipeline: retrying without promotions");
-                Self::build(shaders, g, quad, fallback, true)
+                Self::build(shaders, g, quad, fallback, LeanStages::ALL)
             } else {
                 tracing::warn!(%error, ?shaders, kind, "host pipeline: refused");
                 None
@@ -1871,34 +2130,7 @@ impl HostPipeline {
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
             group_base: None,
-            state: {
-                let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
-                let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
-                    format!(
-                        "fail {} depth-fail {} pass {} func {}",
-                        f.StencilFailOp.0, f.StencilDepthFailOp.0, f.StencilPassOp.0, f.StencilFunc.0
-                    )
-                };
-                let bounds = if depth_bounds { " bounds true" } else { "" };
-                format!(
-                    "depth {} write {} func {}{bounds}; stencil {} read {:#x} write {:#x} front [{}] back [{}]; cull {} front-ccw {}; blend {} src {} dst {} op {} mask {:#x}",
-                    d.DepthEnable.as_bool(),
-                    d.DepthWriteMask.0,
-                    d.DepthFunc.0,
-                    d.StencilEnable.as_bool(),
-                    d.StencilReadMask,
-                    d.StencilWriteMask,
-                    face(&d.FrontFace),
-                    face(&d.BackFace),
-                    r.CullMode.0,
-                    r.FrontCounterClockwise.as_bool(),
-                    b.BlendEnable.as_bool(),
-                    b.SrcBlend.0,
-                    b.DestBlend.0,
-                    b.BlendOp.0,
-                    b.RenderTargetWriteMask
-                )
-            },
+            state: g.draw_state(depth_bounds),
         })
     }
 }
@@ -2347,25 +2579,122 @@ mod tests {
     }
 
     #[test]
-    fn sun_tile_compute_guard_only_applies_on_nvidia() {
+    fn sun_tile_compute_guard_applies_across_vendors() {
         for hash in ["2f03a2df10503cef", "9991e29feaa26e3e"] {
             let shaders = [guard_shader("compute", hash)];
-            assert!(nvidia_lean_compute_guard(&shaders, true));
-            assert!(!nvidia_lean_compute_guard(&shaders, false));
+            assert!(sun_tile_lean_compute_guard(&shaders));
         }
     }
 
     #[test]
     fn sun_tile_compute_guard_excludes_other_pipelines() {
-        for nvidia in [false, true] {
-            let other = [guard_shader("compute", "2f03a2df10503cee")];
-            assert!(!nvidia_lean_compute_guard(&other, nvidia));
-            for stage in ["vertex", "pixel", "mesh"] {
-                for hash in ["2f03a2df10503cef", "9991e29feaa26e3e"] {
-                    assert!(!nvidia_lean_compute_guard(&[guard_shader(stage, hash)], nvidia));
-                }
+        let other = [guard_shader("compute", "2f03a2df10503cee")];
+        assert!(!sun_tile_lean_compute_guard(&other));
+        for stage in ["vertex", "pixel", "mesh"] {
+            for hash in ["2f03a2df10503cef", "9991e29feaa26e3e"] {
+                assert!(!sun_tile_lean_compute_guard(&[guard_shader(stage, hash)]));
             }
         }
+    }
+
+    /// #2674: a pipeline over 64 root DWORDs gives up one stage's promotions
+    /// at a time (the first stage first) before every stage's; a mesh
+    /// pipeline, whose stages are linked, all at once.
+    #[test]
+    fn root_budget_gives_up_one_stage_at_a_time() {
+        let (vs, ps) = (LeanStages(1), LeanStages(2));
+        let both = [true, true];
+        assert_eq!(LeanStages::NONE.next(&both, false), vs);
+        assert_eq!(vs.next(&both, false), ps);
+        assert_eq!(ps.next(&both, false), LeanStages::ALL);
+        assert_eq!(LeanStages::ALL.next(&both, false), LeanStages::ALL);
+        // Only the pixel stage has promotions: it alone, then all.
+        assert_eq!(LeanStages::NONE.next(&[false, true], false), ps);
+        assert_eq!(ps.next(&[false, true], false), LeanStages::ALL);
+        // Mesh pipelines and single stages: all at once, as before.
+        assert_eq!(LeanStages::NONE.next(&both, true), LeanStages::ALL);
+        assert_eq!(LeanStages::NONE.next(&[true], false), LeanStages::ALL);
+        assert!(vs.of(0) && !vs.of(1) && !ps.of(0) && ps.of(1));
+        assert!(LeanStages::ALL.of(2) && !LeanStages::NONE.any());
+    }
+
+    /// The retry chain `build` follows through `root_budget_retry`, with
+    /// `dwords` standing in for the root signature each build would make.
+    fn root_budget_chain(promoted: &[bool], mesh: bool, dwords: impl Fn(LeanStages) -> u32) -> Vec<LeanStages> {
+        let mut lean = LeanStages::NONE;
+        let mut tried = vec![lean];
+        while let Some(next) =
+            root_budget_retry(lean, promoted, mesh, dwords(lean) > larp_shader::emit::ROOT_SIGNATURE_DWORDS)
+        {
+            assert!(tried.len() < 8, "root budget retries must end: {tried:?}");
+            lean = next;
+            tried.push(lean);
+        }
+        tried
+    }
+
+    #[test]
+    fn root_budget_retry_stops_at_the_first_stage_set_that_fits() {
+        let max = larp_shader::emit::ROOT_SIGNATURE_DWORDS;
+        let (none, vs, ps, all) = (LeanStages::NONE, LeanStages(1), LeanStages(2), LeanStages::ALL);
+        // Each lean stage saves 2 DWORDs; the pipeline starts 2 over.
+        let cost = |l: LeanStages| max + 2 - 2 * (l.of(0) as u32) - 2 * (l.of(1) as u32);
+        // #2674: a mixed pipeline (only the vertex stage lean) is what fits.
+        assert_eq!(root_budget_chain(&[true, true], false, cost), [none, vs]);
+        // Losing the vertex stage's promotions is not enough: then the pixel's alone.
+        let pixel_heavy = |l: LeanStages| max + 3 - (l.of(0) as u32) - 4 * (l.of(1) as u32);
+        assert_eq!(root_budget_chain(&[true, true], false, pixel_heavy), [none, vs, ps]);
+        // Neither alone fits: every stage.
+        let both = |l: LeanStages| max + 3 - 2 * (l.of(0) as u32) - 2 * (l.of(1) as u32);
+        assert_eq!(root_budget_chain(&[true, true], false, both), [none, vs, ps, all]);
+        // Still over with everything lean: no further retry.
+        assert_eq!(root_budget_chain(&[true, true], false, |_| max + 9), [none, vs, ps, all]);
+        // Only the pixel stage has promotions: it alone, nothing left after it.
+        // Mesh pipelines: every stage at once, as before.
+        assert_eq!(root_budget_chain(&[false, true], false, |_| max + 9), [none, ps]);
+        assert_eq!(root_budget_chain(&[true, true], true, |_| max + 9), [none, all]);
+        // Within budget, or nothing promoted: built as is.
+        assert_eq!(root_budget_chain(&[true, true], false, |_| max), [none]);
+        assert_eq!(root_budget_chain(&[false, false], false, |_| max + 9), [none]);
+    }
+
+    #[test]
+    fn lean_shader_list_parses_hashes_and_skips_the_rest() {
+        assert!(parse_lean_shaders(None).is_empty());
+        assert!(parse_lean_shaders(Some("  ")).is_empty());
+        assert_eq!(
+            // A valid hash, its duplicate, a second one in upper case, 17 digits, a doubled
+            // prefix, junk, too short.
+            parse_lean_shaders(Some(
+                "0x2620618869072A85, 2620618869072a85;eb9a057a81d18c42 \t0XEB9A057A81D18C42 26206188690772a85 0x0x2620618869072a85 nope 1234"
+            )),
+            vec!["2620618869072a85".to_owned(), "eb9a057a81d18c42".to_owned()]
+        );
+    }
+
+    #[test]
+    fn listed_lean_matches_any_stage_of_the_pipeline() {
+        let list = parse_lean_shaders(Some("eb9a057a81d18c42"));
+        let vs = guard_shader("vertex", "1111222233334444");
+        let ps = guard_shader("pixel", "eb9a057a81d18c42");
+        assert!(listed_lean(&[vs.clone(), ps.clone()], &list));
+        assert!(listed_lean(&[guard_shader("compute", "eb9a057a81d18c42")], &list));
+        assert!(!listed_lean(&[vs.clone()], &list));
+        assert!(!listed_lean(&[vs, ps], &[]));
+    }
+
+    #[test]
+    fn new_pipelines_choose_the_sun_tile_guard_then_the_list() {
+        let list = parse_lean_shaders(Some("eb9a057a81d18c42,2f03a2df10503cef"));
+        let sun = [guard_shader("compute", "2f03a2df10503cef")];
+        let listed = [guard_shader("vertex", "1111222233334444"), guard_shader("pixel", "eb9a057a81d18c42")];
+        let other = [guard_shader("compute", "1111222233334444")];
+        // The guard holds on every vendor and wins even when its shader is also listed.
+        assert_eq!(lean_for(&sun, &list), Some(Lean::SunTile));
+        assert_eq!(lean_for(&sun, &[]), Some(Lean::SunTile));
+        assert_eq!(lean_for(&listed, &list), Some(Lean::Listed));
+        assert_eq!(lean_for(&listed, &[]), None);
+        assert_eq!(lean_for(&other, &list), None);
     }
 
     #[test]
@@ -2374,6 +2703,29 @@ mod tests {
         assert!(retry_lean(true, &E_INVALIDARG.into()));
         assert!(!retry_lean(false, &E_INVALIDARG.into()));
         assert!(!retry_lean(true, &E_OUTOFMEMORY.into()));
+    }
+
+    #[test]
+    fn draw_state_text_is_only_kept_for_diagnostics() {
+        let mut g = GraphicsState::default();
+        g.depth.BackFace.StencilPassOp = D3D12_STENCIL_OP_REPLACE;
+        g.depth.StencilWriteMask = 0x3f;
+        for bounds in [false, true] {
+            let state = g.draw_state(bounds);
+            if cfg!(feature = "diagnostics") {
+                let suffix = if bounds { " bounds true" } else { "" };
+                assert_eq!(
+                    state,
+                    format!(
+                        "depth true write 1 func 2{suffix}; stencil false read 0xff write 0x3f \
+                         front [fail 1 depth-fail 1 pass 1 func 8] back [fail 1 depth-fail 1 pass 3 func 8]; \
+                         cull 3 front-ccw false; blend false src 2 dst 1 op 1 mask 0xf"
+                    )
+                );
+            } else {
+                assert_eq!(state.capacity(), 0);
+            }
+        }
     }
 
     // hodenbaer's #1498 controls for TokyoMkt's #1043 (CGBJ/VIctory).
@@ -2545,7 +2897,23 @@ mod tests {
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             },
         ];
-        let flags = root_flags(false, true, true, false, true);
+        let mut flags = root_flags(false, true, true, false, true);
+        // The test executable uses the system serializer. Older Windows 10
+        // versions support mesh visibility but reject SM 6.6 heap indexing.
+        // Probe those two flags alone so an invalid mesh layout still fails.
+        let heap_flags = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+            | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+        let probe = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 { Flags: heap_flags, ..Default::default() },
+            },
+        };
+        // SAFETY: the empty signature has no parameter or sampler pointers to follow.
+        if let Err(e) = unsafe { D3D12SerializeVersionedRootSignature(&probe, &mut None, None) } {
+            assert_eq!(e.code(), windows::Win32::Foundation::E_INVALIDARG);
+            flags &= !heap_flags;
+        }
         let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
             Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
             Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
@@ -2731,6 +3099,97 @@ mod tests {
         };
         let subobject = InputLayoutSubobject { kind: 12, _pad: 0, layout };
         unsafe { g.read(12, std::ptr::from_ref(&subobject).cast()) }
+    }
+
+    #[test]
+    fn live_stream_reuses_owned_inputs_and_preserves_the_key_text() {
+        let make = |name: &str, index| {
+            let mut state = GraphicsState::default();
+            push_input(&mut state, name, index, DXGI_FORMAT_R32G32B32_FLOAT, 1, 8);
+            state
+        };
+        let first = make("POSITION", 1).share_stream();
+        let text = first.describe();
+        let another = make("POSITION", 1);
+        assert_ne!(first.inputs[0].SemanticName, another.inputs[0].SemanticName);
+        assert_eq!(text, another.describe_legacy());
+        let again = another.share_stream();
+        assert!(Arc::ptr_eq(&first, &again));
+        assert_eq!(
+            again.inputs[0].SemanticName.0,
+            again.names[0].as_ptr().cast()
+        );
+        assert!(!Arc::ptr_eq(&first, &make("NORMAL", 1).share_stream()));
+        assert!(!Arc::ptr_eq(&first, &make("POSITION", 2).share_stream()));
+        let many = || {
+            let mut state = GraphicsState::default();
+            for i in 0..33 {
+                push_input(
+                    &mut state,
+                    "POSITION",
+                    i,
+                    DXGI_FORMAT_R32G32B32_FLOAT,
+                    0,
+                    i * 12,
+                );
+            }
+            state.share_stream()
+        };
+        assert!(!Arc::ptr_eq(&many(), &many()));
+        let long = "X".repeat(65);
+        let large = make(&long, 0).share_stream();
+        assert!(!Arc::ptr_eq(&large, &make(&long, 0).share_stream()));
+    }
+
+    #[test]
+    fn live_stream_checks_every_state_field_before_sharing() {
+        let original = GraphicsState::default().share_stream();
+        let check = |change: fn(&mut GraphicsState)| {
+            let mut state = GraphicsState::default();
+            change(&mut state);
+            assert!(!state.same_state(&original));
+            let text = state.describe_legacy();
+            let shared = state.share_stream();
+            assert!(!Arc::ptr_eq(&shared, &original));
+            assert_eq!(shared.describe(), text);
+        };
+        check(|s| s.sample_mask = 0);
+        check(|s| s.blend.RenderTarget[7].RenderTargetWriteMask = 0);
+        check(|s| s.rasterizer.DepthBiasClamp = -0.0);
+        check(|s| s.rasterizer.SlopeScaledDepthBias = -0.0);
+        check(|s| s.rasterizer.DepthBias = 1);
+        check(|s| s.depth.DepthEnable = false.into());
+        check(|s| s.depth_bounds = true);
+        check(|s| s.strip_cut = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF);
+        check(|s| s.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
+        check(|s| s.targets.RTFormats[7] = DXGI_FORMAT_R8G8B8A8_UNORM);
+        check(|s| s.depth_format = DXGI_FORMAT_D32_FLOAT);
+        check(|s| s.samples.Quality = 1);
+    }
+
+    #[test]
+    fn live_stream_evicts_old_states_without_invalidating_held_ones() {
+        let state = |mask| {
+            GraphicsState {
+                sample_mask: mask,
+                ..Default::default()
+            }
+            .share_stream()
+        };
+        let held = state(0);
+        let old = Arc::downgrade(&state(1));
+        for mask in 2..RECENT_STATES as u32 {
+            state(mask);
+        }
+        assert!(Arc::ptr_eq(&held, &state(0)));
+        state(RECENT_STATES as u32);
+        assert!(old.upgrade().is_none());
+        assert!(Arc::ptr_eq(&held, &state(0)));
+        for mask in 1..=RECENT_STATES as u32 {
+            state(mask);
+        }
+        assert!(!Arc::ptr_eq(&held, &state(0)));
+        assert_eq!(held.describe(), state(0).describe());
     }
 
     #[test]

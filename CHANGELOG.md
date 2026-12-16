@@ -1,5 +1,114 @@
 # Changelog
 
+## 0.7.5-amd.1 (vodkamodka) - VODKA 0.7.5 under the RX 7900 XTX layer (15.12.2026)
+
+Merged [VODKA v0.7.4](https://github.com/skuza-oss/vodka/releases/tag/v0.7.4) (`18b1fcf3`) and the
+v0.7.5 bump (`926b76cb`). Where VODKA brings its own version of something vodkamodka had ported,
+VODKA's is taken: the sharded texture event readers, the DirectStorage staging floor
+(`LARP_DSTORAGE_STAGING_MB` is gone), `LARP_HEAP_DIRECT` (now opt-in) and the rectangle mode from
+`prepare_for`. Kept on top: the AMD frame generation proxy and its pacing anchor, HUD-less capture,
+Anti-Lag 2 and everything in the entries below.
+
+Measured on the RX 7900 XTX at 3440x1440, FSR Quality, HDR, frame generation off, 60 cap, same view:
+43.3 fps before (p99 27.3 ms), 46.3 fps after (p99 24.7 ms). All 26,148 programs translate and
+validate.
+
+Also in:
+- Wave32 programs on Wave64 hosts (ported from VictoryX-dev/Revive #146): ballot halves for lanes
+  32-63, `v_mbcnt`, `v_readlane` and compute `v_readfirstlane`.
+- The borderless window is fitted again when the title stretches a 21:9 picture over a 32:9
+  monitor (it showed stretched until Alt+Enter twice).
+- VODKA #2571: the sun-tile depth pass and classifier (`2f03a2df10503cef`, `9991e29feaa26e3e`) run
+  with unpromoted bindings on every vendor. It does not cure the black stepped ground at the shore
+  on this card (checked in play); kept because it is harmless here.
+- VODKA #2585: dark strips on water in the tiled local-light pass.
+- VODKA #2671 (port of larpcity/larp#6825): `LARP_WATER_DISTURBER_ORDER=0|1|probe` keeps the
+  render-side water disturbers in step with their rotation. Off by default in code; set to `1` in
+  the launcher environment on this PC. In `probe` mode 9 % of the generations were out of order on
+  this card; with `1` every fault counter stays at 0. Frame rate unchanged (46.7 / 47.6 fps).
+- Wave64 lane pairs read the second dword under a regional ballot, and `v_readlane` picks the half
+  by lane bit 5 (larpcity/larp #5604 via VictoryX-dev/Revive #153).
+- Sampler descriptions are cleaned before they reach D3D12 (address modes, compare, NaN and inverted
+  LOD ranges, border), with point-mip anisotropy where `D3D12_OPTIONS19` reports it (larp #6531 via
+  Revive #151). Plain samplers now carry `ComparisonFunc = NEVER`, so `LARP_MIP_BIAS` would reach
+  more of them; it is not set on this PC.
+- Self-copies and flagless depth clears that D3D12 rejects are skipped, and `ResolveQueryData` is
+  bounded (larp #6533 via Revive #151).
+- VODKA #2784: the lighting and phase 11 split recording from 0.7.4 no longer races on the deferred
+  lighting globals (`LARP_LIGHTING_3WAY_SYNC` defaults to `past46`), keeps Part A2's `dil`, clears
+  the phase 11 render-target flag and loses the LPT wait convoy.
+- Six stability fixes ported from LarpCity: copyback sources are kept until the submission ends
+  (#6889), satisfied fence waits survive deferred signal batches (#6859), refused buffer SRVs are
+  cleared (#6858), the BVH index count is not read without an index buffer (#6856), MSAA resolves
+  are validated (#6862), and piece upload reservations wake their waiters on cancellation (#6855).
+- Five small CPU savings from open VODKA PRs: fixed-size GPU commands appended in one operation
+  (#2737), no pipeline state summaries outside diagnostics (#2745), completed mip levels tracked
+  with a mask per slice (#2764), texture relocation candidates grouped in place (#2770), shared
+  pipeline keys stored inline (#2779). No frame rate change measured (40.6 against 41.1 fps, same
+  night scene).
+- `LARP_FRAME_MARKS`: a per-frame timestamp ring for diagnostics, off by default.
+- `LARP_GAME_CLOCK=HH:MM[,freeze]` sets the title's time of day after the save has loaded (written
+  on the title's weather thread, build 1.0.2.1 only). Set to `12:00` in the launcher environment
+  on this PC.
+- VODKA #2460: the Full local shadow tile (`07c93bfb77fecebb`) reduces both Wave32 halves before
+  it classifies the tile, so a tile no longer goes black from one half. The shader is fixed at
+  Wave32 and so applies on the RX 7900 XTX.
+- VODKA #2438: `LARP_LEAN_SHADERS=<hashes>` runs listed shaders with unpromoted bindings without a
+  pipeline rebuild (a tool to bisect promoted-binding artifacts). The sun-tile guard still wins
+  on every vendor.
+- HDR paper white for UI planes and overlays is back (`hdr_paper_white`; lost in the 0.7.1-amd.2
+  merge, the HUD sat at a fixed 150 nits).
+- `LARP_PARK_CLOSE=0` closes title lists on their workers (for A/B), and `LARP_D3D12_DRED` no
+  longer changes the pipeline identity.
+
+The last four are covered by the test suites and by the full translate and pipeline sweep (25,758
+pipelines before and after, same failure list); and by two short runs in play (start, load, camera pan, clean exit, no new warnings). A third run at a fixed
+12:00 showed no black ground patches or square shadow blocks at the house and the shore.
+
+Known and open on this card: black stepped ground tiles at sandy shores (VODKA #2206), doubled
+contours around the driven car with FSR frame generation from 30 fps, brightness pumping, stair-stepped
+power lines.
+
+Two `larp-gpu` tests fail as they do upstream: the Frame Warp test needs `nvngx_latewarp.dll`, and
+`texture_threads(16)` expects 4 where the pool answers 2.
+
+## 0.7.3-amd.2 (vodkamodka) - picture and stability fixes from open VODKA PRs (14.12.2026)
+
+On top of 0.7.3-amd.1, open VODKA pull requests that touch Radeon RX 7000 picture faults or crashes:
+- #1928: the tinted car glass and sunroofs (`c5d4ff74b695d1f2`) leave at the kill on AMD instead of
+  showing flickering dark 2x2 quads (VODKA #1926, RX 9070 XT tested in play). vodkamodka keeps
+  its five RDNA exclusions next to it; unset and `rdna-exclusions` key the translation cache as
+  `rdna-exclusions+glass`, `LARP_KILLS_GO_ON=all` restores the old translation.
+- #1975 (from LarpCity 00779b82): wave32 pixel and vertex programs keep lane ids 0-31 on 64-lane
+  host waves (Radeon), fixing a repeated lane id in a glass shader.
+- #2178: a broken lane table fails that one translation instead of aborting the process
+  (`0xC0000409`, VODKA #2067).
+- #2192, #2169: no FSR context creation, dispatch or FidelityFX version discovery on a removed
+  device, so a driver reset ends with a clean error instead of a second fault.
+
+Ported from larpcity/larp and larp-amd, built and swept on the RX 7900 XTX (all 26,148 programs
+translate, all 25,758 pipelines compile, no compiler crash):
+- `LARP_FSR_AUTO_EXPOSURE=0` and `LARP_FSR_PRE_EXPOSURE=<number>` (larpcity #1206): opt-in, for
+  brightness pumping; the game asks FSR for automatic exposure (`flags=0x29`). Unset keeps the
+  title's flags.
+- A tabled raw view's shift is read from t253, not its packed bits (larpcity 3bc997b1): black
+  flickering blocks.
+- `CS_Emit_Static_Sphere` (`06cf47dbd76827cd`) joins the guarded idle LDS reads (larpcity 94d17b14).
+- Streamed geometry is committed whole on cards with 14 GiB or more instead of tile-mapped
+  (larpcity #5499), against streaming hitches; `LARP_GEOMETRY_WHOLE=0` turns it off.
+- `LARP_LOOP_EXIT` on by default on RDNA 3 under Windows (larp-amd ca64b8f7): loops leave through
+  their own exit at the iteration limit, fewer live registers in AMD's compiler. `LARP_JOIN_EDGES`
+  from the same change stays opt-in: it crashed the driver's compiler on three decal programs.
+  Both key the shader cache, so shaders are translated again once.
+
+Diagnostics: info lines name where the interface is composited when no HUD-less colour is copied,
+and how many planes frame generation is given over the picture.
+
+Checked and already in 0.7.3: #2060 (ray query fields read only after a hit). Taken and reverted: #2209 (shoreline float textures kept separate with extra flags): the first
+run on the RX 7900 XTX showed red water with it, and its author had not tested it in game. Not taken: #2259
+(shadow reconstruction, tested on NVIDIA only), #2116 (VirtualFree guard, large and untested on
+0.7.3), #2198 (opt-in variant of #1928).
+
 ## 0.7.3-amd.1 (vodkamodka) - VODKA 0.7.3 + vodka-rdna 1.4.1-pre.2 (14.12.2026)
 
 Rebuilt on [VODKA v0.7.3](https://github.com/skuza-oss/vodka/releases/tag/v0.7.3) (promoted
@@ -55,6 +164,47 @@ Build: `target-cpu=znver4`, one codegen unit.
 Not taken: vodka-rdna's 8-10 GB VRAM paging, launcher presets/mods/diagnostic UI (VILauncher builds
 the runtime only), RDNA 2-only fixes, DCC/HTILE opt-in; vodka-rdna's spin-wait polling (off by
 default there) and its low-4 GiB guard (0.7.1 has its own reserve).
+
+## 0.7.5 - 1-click Reflex 2 Frame Warp runtime installer
+
+**Upgrading from v0.7.2, v0.7.3, or v0.7.4?** Keep your existing shader cache. v0.7.5 preserves **100% of existing CPU VSH5 shader translations and cached PSO blobs** with **zero full shader rebuild**.
+
+### 1-click Reflex 2 Frame Warp runtime (`nvngx_latewarp.dll`)
+- **Get Runtimes integration:** Add `NVIDIA Reflex 2 Frame Warp 310.7` (`dlss-latewarp`, ~0.9 MB, NVIDIA Authenticode-signed `nvngx_latewarp.dll` 310.7.0.0 hosted on `skuza-oss/vodka-runtimes` and verified strictly by SHA-256) to **System -> Get Runtimes** in the launcher and to `scripts/get-runtimes.ps1` (`-Components DLSSLATEWARP`).
+- **Automatic recommendation:** Enabling **Reflex 2 Frame Warp** on an NVIDIA RTX GPU now automatically includes `dlss-latewarp` in the launcher's recommended runtimes list so players can install it in one click.
+- **Clearer guidance across all 13 locales:** Update the in-game F9/F10 missing-DLL status text, `docs/frame-warp.md`, and all 13 launcher translations to point directly to **Get Runtimes**.
+
+## 0.7.4 - Zero-rebuild CPU & streaming overhaul, falling rain fix, Reflex 2 Frame Warp upgrade, MnK & stability fixes
+
+**Upgrading from v0.7.2 or v0.7.3?** Keep your existing shader cache — v0.7.4 preserves **100% of existing CPU VSH5 shader translations and cached PSO blobs** with **zero full shader rebuild** (only the startup manifest index refreshes quickly on first launch from cached PSO blobs).
+
+### Falling rain particles fix & opt-in Rain Fix
+- **Fix missing falling rain streaks on promoted shaders:** Replace legacy D3D12 UAV barriers in `HostList::card_srv_padded()` and `HostList::card_constants_at()` with tightly scoped Enhanced Buffer Barriers (`shader_sync | SYNC_CLEAR_UAV | SYNC_COPY`, `ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST` for sources; `SYNC_DRAW | SYNC_ALL_SHADING` for direct-list `DATA_STATIC_WHILE_SET_AT_EXECUTE` destinations — no `SYNC_ALL` or `ACCESS_COMMON` full-GPU drains) so 4-byte GPU-written weather particle counters are visible to `CopyBufferRegion`. Also handle raw-SRV reinterpretation of shape-10 typed buffers in `draw.rs`. Verified live on stock shaders with full airborne rain streaks and splashes.
+- **Opt-in Rain Fix (`LARP_RAIN_FIX`, off by default):** Add a live F10 / launcher toggle (all 13 locales) that remaps non-mission seasonal wet weather presets to working rainy presets and keeps falling-rain intensity synchronized with weather blends while preserving scripted mission/cutscene weather and external FX overrides. Cache verified committed memory regions in a 16-slot `MappedCache` (invalidated on root pointer changes) so steady-state weather ticks make zero `VirtualQuery` syscalls and avoid Windows VAD lock contention (**35.90 FPS / 99% GPU** vs **35.80 FPS / 98% GPU** off on `city-spin`). Ported from [#2326](https://github.com/skuza-oss/vodka/pull/2326) (originally [#1652](https://github.com/skuza-oss/vodka/pull/1652) by `@kGierek`, adapted from Enlil / KetcappDev).
+
+### Reflex 2 Frame Warp upgrade (Experimental, off by default)
+- **Adaptive controller & mouse prediction:** Replace fixed-gain right-stick calibrators with adaptive `cam_rate` velocity tracking, smooth slow-pan mouse velocity blending, `even`/`span` timing normalization, `slow_fade` deadband, input-delay parity, and hardened reset/reversal suppression. Eliminates `"calibrating camera..."` dropouts on eased controller pans.
+- **Sane opt-in defaults & DLSS Frame Generation pairing:** Keep `frame_warp` off by default, while enabling `WITH_FG`, `FG_FIELD`, pure-rotation `ORBIT=0`, `PITCH=0`, and 96 px mirrored `EDGE_PAD` when opted in (all remain env-overridable) on top of VODKA's analytic `RotationField` (`field.rs`), bounded fence-leased `margin.rs`, and strict Streamline tag-failure guards.
+- **Live F10, reach control & honest telemetry:** Expose **Reflex 2 Frame Warp** and **Frame Warp reach** (`1.0°–4.0°`, default `1.9°`, `LARP_FRAME_WARP_MAX_DEG`) live in F10 and the launcher, unblock Frame Warp alongside 2×/3×/4× DLSS Frame Generation (keeping FSR/XeSS FG blocked with localized hints across all 13 locales), and show exact `WarpState` status in F9/F10.
+- Adapted from [tomk134/vodka-fw](https://github.com/tomk134/vodka-fw) (Build 21, `0ede3b2`, GPL-3.0-or-later). Thanks to `tomk134` (`tomgks#1371`).
+
+### CPU, streaming, ray tracing & audio performance (zero cache rebuild)
+- **Command recording & draw hot paths:** Lock-free `List::state` and direct `thin::translate()` dispatch, 16-shard `LIST_COUNTERS`, stack `BARRIER_GROUPS`, `PromotedStageCache` with direct-CBV and cross-slot invalidation, yielding `read_record` spin budget (`128` spins with yield at `64`, adapted from `larpcity/larp#1419`), lock-free `HostHeap` bitsets (`larpcity/larp#888`), and `replay.rs` dirty fast-path.
+- **Render-phase scheduling & 8C/16T audio stability:** Restore `Auto` `subrender_workers` in the launcher (preserving 6C/12T core-aware worker scaling), 4,096-slot `track_cell`, and Dynamic LPT scheduling + 4-way Lighting & Phase 11 splits + critical-path priority boost (`ABOVE_NORMAL` default, strictly below `+2` Opus/DSP & `+15` XMA/mixer) with CET-safe stubs and drain guards (adapted from `larp-more-better` / `cuddlyblanket/larp-frontier`, GPL-3.0-or-later). Restore `(logical / 4).clamp(1, 4)` Opus worker scaling and extend streaming/submission guardrails (`mips`, `dstorage`, `sendprep`) through `<= 16T` to eliminate audio crackling and `prep_ms` priority inversion on 8C/16T CPUs.
+- **D3D12 host, RT/BVH & memory:** Lock-free `titleviews` seqlock + `SectionIndex`, release `safecopy::Step` elision (`larpcity/larp#1260`), non-target `TARGET_VIEW_EPOCH` filtering, collapsed `Host::submit` scans, `boost_mmcss_games` guard, sharded `heaps::POOLS`, single-pass RT `heap_structures` + 4-entry live cache + batched `publish_builds` + scoped UAV barriers (`larpcity/larp#6757`) + BVH TLS scratch, 3-level 64 KiB `PageBits` radix table in `watch.rs`, and opt-in `LARP_HEAP_DIRECT=1` direct GPU upload path (thanks to `@ddxsuperman` / `VGLALALA/vodka-rdna#79`).
+- **Streaming, audio, HLE & build:** DirectStorage fast-driving starvation fix + 16-shard index + over-cap CRC32 skip, 6C/8C-safe FIFO sharded `texevents` + bounded mip/detile pools, Stream Pager refusal yield + bounded LIFO `WarmPool` + off-lock `VirtualFree` (`larpcity/larp#6659`, `#6758`), 32-shard `xmem` registry, shared-read XMA heap + active-slot bitsets + lock-free XApu slots + bit-exact AVX2 XMA FFT/overlap-add, default EcoQoS disable (`LARP_DISABLE_ECOQOS=0` to opt out) with independent `IGNORE_TIMER_RESOLUTION` fallback so the 5.3 ms audio mixer never silently loses timer-throttling opt-out, and release `codegen-units = 1`.
+
+### Controls, display, stability & launcher UX
+- **Keyboard & mouse fixes (`#1380`):** Discriminate safe-drilling from weightlifting via the drill control signature (adapted from `@Strykus` PR `#1084`) so gym clicks respond immediately while safe drills keep smooth analog pressure and survive transient F10/pause overlays; clarify the default `V` binding as **Map / View** with Quick Navigation (`D-Pad Down` + `Space`) and `F7` camera hints across all 13 locales; add NPC dialogue prompt/input regression coverage across Standard, Classic, and custom layouts.
+- **Hardening & diagnostics (adapted from [Beer-by-Foxhound](https://github.com/readmet3xt-lab/Beer-by-Foxhound), GPL-3.0-or-later):**
+  - Alt+Enter DXGI fullscreen hardening & automatic exclusive-fullscreen recovery across both plain and Streamline-wrapped DXGI factories (`b001b2f`).
+  - Native 5K2K (`5120×2160`) indirect final-gather lighting split `SPLIT = 6` (`1f0317d`).
+  - Controller **View + Menu** chord to toggle the in-game F10 overlay (`58ac30e`).
+  - Process & system RAM/commit telemetry (`ram_mb`, `committed_mb`, `pc_ram_free_mb`, `pc_commit_free_mb`) in the 30-second `cardmem` summary (`8605958`).
+  - Named camera-hook `abort_lost_return` crash logging to tracing and `crashes.log` (`9b40356`).
+  - Atomic `settings.ini` and `bindings.ini` persist retry on transient Windows antivirus `PermissionDenied` locks (`7cfbd14`).
+  - Deterministic `prepare-shaders` skipped-shader breakdown by normalized reason with hash prefixes (`3a862ed`).
+- **Launcher, DLSS 5 & localization:** Add Japanese (`ja`) localization (bringing total to 13 languages), DLSS 5 **25%** scale preset, workstation RTX DLSS 5 support (`#2255`), and 18 zero-rebuild community PRs covering shader discovery, streaming, Windows checks, and Linux launcher scripts.
 
 ## 0.7.3 - Zero-rebuild RTX 40 tile fix, all-RTX DLSS 5, streaming & CPU pacing, unified Linux launcher
 

@@ -641,7 +641,7 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
         s.menu.page = (page + 1) % PAGE_COUNT;
     } else if act & CONFIRM != 0 {
-        match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
+        match s.opts[o].env_name().filter(|_| s.opts[o].env.is_some()) {
             Some(var) => {
                 s.menu.note = Some(format!(
                     "Fixed by {var} in the environment: not changed here."
@@ -1025,7 +1025,7 @@ fn show(s: &mut State) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
     }
     let (effect, effect_tone, state_line) = match selected {
-        Some(o) => match (&o.env, o.def.env) {
+        Some(o) => match (&o.env, o.env_name()) {
             (Some((text, _)), Some(var)) => (
                 format!("Fixed by {var}={text} in the environment; the file's value is not used."),
                 Tone::Fixed,
@@ -1484,6 +1484,29 @@ mod tests {
         }
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn rain_fix_changes_live_and_reset_restores_the_launcher_default() {
+        let mut s = open_menu();
+        s.path = std::env::temp_dir().join(format!("larp-rain-menu-{}.ini", std::process::id()));
+        let contents = "[picture]\nrain_fix = default\n; keep\n";
+        std::fs::write(&s.path, contents).unwrap();
+        s.file = file::File::parse(contents);
+        s.opts = crate::settings::options(&s.path, &s.file);
+        let i = s.opts.iter().position(|o| o.def.target == Target::RainFix).unwrap();
+        assert!(on_page(&s, 0).contains(&i));
+        assert_eq!(s.opts[i].when(false), When::Now);
+        assert_eq!(s.opts[i].written(), None);
+        for (pick, expected) in [(Some(1), Some(true)), (Some(0), Some(false)), (None, None)] {
+            change(&mut s, i, pick);
+            assert_eq!(crate::settings::rain_fix(), expected);
+            let saved = std::fs::read_to_string(&s.path).unwrap();
+            assert!(saved.contains("; keep"));
+            let reread = crate::settings::options(&s.path, &file::File::parse(&saved));
+            assert_eq!(reread[i].running, pick);
+        }
+        std::fs::remove_file(s.path).unwrap();
     }
 
     #[test]

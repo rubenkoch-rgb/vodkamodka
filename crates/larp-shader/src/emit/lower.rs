@@ -345,7 +345,10 @@ pub fn promote_bindings_enabled() -> bool {
         return false;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| env_switch_on("LARP_PROMOTE_BINDINGS"))
+    // vodkamodka: off unless asked for. On this fork's one target (RX 7900 XTX) the
+    // builds without promoted bindings show no water flashes, black shore or light
+    // flicker; `LARP_PROMOTE_BINDINGS=1` brings VODKA's default back.
+    *ON.get_or_init(|| std::env::var("LARP_PROMOTE_BINDINGS").ok().is_some_and(|v| env_switch_value(Some(&v))))
 }
 
 /// `LARP_ROOT_BUDGET_GUARD` (default on; `0`/`off` disables): a stage whose
@@ -1425,6 +1428,10 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// `LARP_LOOP_EXIT` ([`super::loop_exit`]): latches (IR blocks that only jump back to a
+    /// counted header) whose one predecessor counted the iteration and folded the limit into
+    /// its own exit branch ([`Self::folded_latch`]), with the count they carry back.
+    latch_next: HashMap<usize, V>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
@@ -1615,8 +1622,7 @@ enum MaskData {
     /// Pixel and vertex programs: ballots over the host's wave, whatever its
     /// size. Only uses that mean the same on any wave are allowed: counts,
     /// the first lane, the count below a lane, equality (the HLSL wave
-    /// operations the console compiler expands). Lane numbers stay host
-    /// lanes throughout (`v_mbcnt`, `v_readlane` at a computed lane).
+    /// operations the console compiler expands).
     Host,
     /// Mesh programs: their lanes and waves (LDS per console wave) are the
     /// console's but no host wave size can be declared.
@@ -3204,6 +3210,23 @@ thread_local! {
     /// For tests on this thread: [`host_uses_wave32`] as if the host's widest wave were 32
     /// lanes (`Some(true)`) or 64 (`Some(false)`), whatever [`set_host_max_wave`] said.
     pub(super) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: [`widen_joins_on_host`] as on an AMD host (`Some(true)`) or
+    /// another (`Some(false)`), whatever [`set_host_amd`] said.
+    pub(super) static TEST_HOST_AMD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether [`Lower::split_join`] may take the per-lane branches before a descriptor join
+/// wave-wide ([`super::widen`]): not on an AMD host. There a joined descriptor stays a
+/// non-uniform handle per lane, the form the retry falls back to anyway. AMD's D3D12 shader
+/// compiler (`amdxc64.dll`) crashed on the widened form, and RX 9000 / RX 7000 cards lost the
+/// device seconds after entering the world with it (larp-amd #348 / PR #419, ported in
+/// VGLALALA's vodka-rdna v1.3.3 e48536bc; VODKA #2799, #2775, #2686, #2702).
+fn widen_joins_on_host() -> bool {
+    #[cfg(test)]
+    if let Some(amd) = TEST_HOST_AMD.get() {
+        return !amd;
+    }
+    !host_is_amd()
 }
 
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
@@ -3925,7 +3948,17 @@ impl<'a> Lower<'a> {
                     s.lds_dwords += n_host_waves;
                 }
             }
-            if console_lanes || one_wave && s.lds_dwords > 0 {
+            // A compute program with a `v_readfirstlane_b32` that is no waterfall
+            // loop's must run at the console's wave width on a host with waves of
+            // 64 (AMD): left to the driver, a wave32 8x8 tile pass may run in waves
+            // of 64 and give lane 0's value to both console waves in one. Not on a
+            // host limited to 32 lanes, which cannot declare 64. (VictoryX-dev/Revive #146)
+            let needs_first_lane_wave = (!host_uses_wave32() || wave == 32)
+                && insts().any(|i| {
+                    i.name() == "v_readfirstlane_b32"
+                        && !i.writes.first().is_some_and(|w| x.res.waterfall.reads.contains(&w.1))
+                });
+            if console_lanes || one_wave && s.lds_dwords > 0 || needs_first_lane_wave {
                 s.wave_size = Some(wave);
             }
         }
@@ -4153,6 +4186,7 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
+            latch_next: HashMap::new(),
             abort: None,
             rules: super::by_hash::current(),
             meets: Vec::new(),
@@ -6039,6 +6073,16 @@ impl<'a> Lower<'a> {
                         return Err("a lane mask exchanged where not every lane runs");
                     }
                     xy = self.exchange_halves(at, xy.0);
+                } else if self.mask_data == MaskData::Host && !self.x.native.wave64 && !host_uses_wave32() {
+                    // A wave32 pixel or vertex program cannot declare its wave size,
+                    // so a host wave of 64 runs two console waves of 32: lanes 0..31
+                    // take the ballot's first dword, lanes 32..63 its second.
+                    // (VictoryX-dev/Revive #146)
+                    let i32t = self.s.t.i32;
+                    let lane = self.s.op(at, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+                    let k32 = self.s.m.i32(32);
+                    let in_hi = self.s.m.cmp(at, pred::IUGE, lane, k32);
+                    xy.0 = self.s.m.select(at, in_hi, xy.1, xy.0);
                 }
                 self.ballots.insert(lo, xy);
                 xy
@@ -11020,10 +11064,7 @@ impl<'a> Lower<'a> {
             && !(self.x.native.wave64 && host_uses_wave32())
             && !LANE_PAIRS.get()
             && !LOCAL_WAVES.get()
-            // Not on an AMD host: AMD's D3D12 shader compiler (`amdxc64.dll`) crashes or
-            // faults on the widened form (RX 9070 XT / RX 7000, larp-amd #348 / PR #419,
-            // vodka-rdna 1.3.3); a handle kept per lane avoids the device removals.
-            && !host_is_amd()
+            && widen_joins_on_host()
             && self.whole_blocks().is_some();
         if !widenable || SPLIT_JOINS.get() {
             return Some(true);
@@ -12904,14 +12945,14 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let (in_heap, _, offset) = self.in_heap(index);
-        if self.packed_shifts && self.through_tables(src, true) {
-            // Non-heap table words pack `(shift >> 2)` in bits 28..29 (`shift` in {0, 4, 8, 12}).
-            let s26 = self.s.m.i32(super::shader::SHIFT_PACK_SHIFT - 2);
-            let m12 = self.s.m.i32(12);
-            let shifted = self.s.m.bin(c, Bin::LShr, index, s26);
-            let packed = self.s.m.bin(c, Bin::And, shifted, m12);
-            return self.s.m.select(c, in_heap, offset, packed);
-        }
+        // The shift is always read from the slot's `t253` dword, never from
+        // the bits 28..29 the layer packs into a table word: those hold the
+        // slot's shift as it was when the word was built, while the heap slot
+        // and its `t253` dword are rewritten in place when the slot takes
+        // another view, so a word built before that and read after it gives
+        // the old shift and raw reads land 4 to 12 bytes off (small black
+        // blocks flickering in fog on AMD). From larpcity/larp 3bc997b1
+        // (#6328, #6436).
         let clean = if self.packed_shifts {
             let mask = self.s.m.i32(super::shader::TABLE_SLOT_MASK);
             self.s.m.bin(c, Bin::And, index, mask)
@@ -14223,6 +14264,22 @@ impl<'a> Lower<'a> {
                     }
                     return int(self, r);
                 }
+                let lane = if self.mask_data == MaskData::Host
+                    && !matches!(lane, V::Const(_))
+                    && !self.x.native.wave64
+                    && !host_uses_wave32()
+                {
+                    // In a wave32 pixel or vertex program run in host waves of 64, a
+                    // computed lane (from `s_ff1` or `v_mbcnt` over this half's
+                    // ballot) counts from this console wave's first lane: add the
+                    // half's 32 so lanes 32..63 read their own wave. (VictoryX-dev/Revive #146)
+                    let me = self.s.op(self.cur, "waveGetLaneIndex", Attr::ReadOnly, self.s.t.i32, 111, &[]);
+                    let k32 = self.s.m.i32(32);
+                    let base = self.s.m.bin(self.cur, Bin::And, me, k32);
+                    self.s.m.bin(self.cur, Bin::Or, lane, base)
+                } else {
+                    lane
+                };
                 let r = self.read_lane(a, lane);
                 int(self, r)
             }
@@ -15468,19 +15525,26 @@ impl<'a> Lower<'a> {
                 // Bits of the mask's low (high) half below this lane, plus src1:
                 // with an all-ones mask, the lane index.
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
-                // Mesh lanes are the console's by construction; pixel and
-                // vertex lanes are the host's, as their masks are.
+                let mut wrap_lane_id = false;
                 if self.mask_data == MaskData::Host {
                     // Host lanes: the mask must be one (a ballot) or all lanes.
                     let Fields::Valu(v) = &inst.fields else {
                         unreachable!()
                     };
                     let host = match v.src.first() {
-                        Some(&Operand::Const(193)) => true,
+                        Some(&Operand::Const(193)) => {
+                            wrap_lane_id = !self.x.native.wave64 && !host_uses_wave32();
+                            true
+                        }
                         Some(&Operand::Scalar { code, .. }) => {
-                            inst.read(Reg::S(code)).is_some_and(|m| {
+                            let ballot = inst.read(Reg::S(code)).is_some_and(|m| {
                                 self.x.st.masks.contains_key(&m) || self.x.st.highs.contains_key(&m)
-                            })
+                            });
+                            // A ballot over this console wave's half of a host wave of
+                            // 64 (`mask_dword`): the count below is from the half's
+                            // first lane. (VictoryX-dev/Revive #146)
+                            wrap_lane_id = ballot && !self.x.native.wave64 && !host_uses_wave32();
+                            ballot
                         }
                         _ => false,
                     };
@@ -15492,6 +15556,7 @@ impl<'a> Lower<'a> {
                     self.cross_lane(false)?;
                 }
                 let lane = self.console_lane();
+                let lane = if wrap_lane_id { m31(self, lane) } else { lane };
                 let below = if name == "v_mbcnt_lo_u32_b32" {
                     lane
                 } else {
@@ -17955,6 +18020,13 @@ impl<'a> Lower<'a> {
             .last()
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
         let term = match self.x.st.exits[b] {
+            LaneExit::Jump(t) if self.latch_next.contains_key(&b) => {
+                // (`LARP_LOOP_EXIT`: counted and limited by the branch that led here)
+                let next = self.latch_next[&b];
+                let c = self.cur;
+                self.counters.get_mut(&t).expect("header").1.push((next, c));
+                Term::Br(self.block[t].expect("reachable"))
+            }
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
                 let ok = self.count_iteration(t, pred::IULT);
                 let abort = self.abort_block();
@@ -18055,7 +18127,28 @@ impl<'a> Lower<'a> {
                     |l: &Self, to: usize| l.counters.contains_key(&to) && l.rpo[to] <= l.rpo[b];
                 // (No `xor` of a compare: a loop exit testing one hung the
                 // AMD driver.)
-                let cond = if back(self, taken) {
+                // (`LARP_LOOP_EXIT`: a latch of its own behind this branch is counted here,
+                // and the limit leaves through the branch's other side, the loop's exit)
+                let cond = if let Some(h) = self.folded_latch(b, taken, not_taken) {
+                    let (ok, next) = self.count_ahead(h, pred::IULT);
+                    if super::loop_report() {
+                        let over = self.over_limit(next);
+                        let no = self.s.m.bool(false);
+                        let stop = self.s.m.select(self.cur, cond, over, no);
+                        self.report_limit(h, stop);
+                    }
+                    self.latch_next.insert(taken, next);
+                    self.s.m.bin(self.cur, Bin::And, cond, ok)
+                } else if let Some(h) = self.folded_latch(b, not_taken, taken) {
+                    let (stop, next) = self.count_ahead(h, pred::IUGE);
+                    if super::loop_report() {
+                        let no = self.s.m.bool(false);
+                        let stopped = self.s.m.select(self.cur, cond, no, stop);
+                        self.report_limit(h, stopped);
+                    }
+                    self.latch_next.insert(not_taken, next);
+                    self.s.m.bin(self.cur, Bin::Or, cond, stop)
+                } else if back(self, taken) {
                     let ok = self.count_iteration(taken, pred::IULT);
                     self.s.m.bin(self.cur, Bin::And, cond, ok)
                 } else if back(self, not_taken) {
@@ -18113,10 +18206,85 @@ impl<'a> Lower<'a> {
     /// critical-edge block): the count goes up; the result compares it with
     /// [`LOOP_LIMIT`] by `p` (below: go on; at or above: stop).
     fn count_iteration(&mut self, to: usize, p: u8) -> V {
+        let (over, next) = self.count_ahead(to, p);
+        if super::loop_report() {
+            let stop = if p == pred::IUGE { over } else { self.over_limit(next) };
+            self.report_limit(to, stop);
+        }
+        self.counters
+            .get_mut(&to)
+            .expect("header")
+            .1
+            .push((next, self.cur));
+        over
+    }
+
+    /// `LARP_LOOP_EXIT` ([`super::loop_exit`]): the loop header `latch` jumps back to, when IR
+    /// block `latch` is a latch whose only predecessor is `from` (branching to it or to
+    /// `other`) and `other` lies outside the loop. `from` then counts the iteration and leaves
+    /// through `other` at the limit, as a branch straight back to a header does: the loop keeps
+    /// its one exit, where the latch's own count would add a second one, a return from the
+    /// program ([`Self::abort_block`]). That second exit (a return inside each loop) is what
+    /// made AMD's compiler keep the values of the whole program live through its loops
+    /// (CS_Gather_Classified_19 256 VGPRs and spills -> 144). Ported from cool_fox 6becc5fc2.
+    fn folded_latch(&self, from: usize, latch: usize, other: usize) -> Option<usize> {
+        // (Not where the other side is itself a back edge, "continue" of an outer loop: that
+        // edge must keep its own count, `count_iteration`, which the fold would skip.)
+        if !super::loop_exit() || latch == from || self.rpo[other] <= self.rpo[from] {
+            return None;
+        }
+        let LaneExit::Jump(h) = self.x.st.exits[latch] else { return None };
+        if !self.counters.contains_key(&h) || self.rpo[h] > self.rpo[latch] || h == latch {
+            return None;
+        }
+        let preds = |n: usize| self.x.p.blocks[n].preds.iter().copied().filter(|&q| self.block[q].is_some());
+        if preds(latch).any(|q| q != from) {
+            return None;
+        }
+        // the natural loop of the back edge latch -> h
+        let mut inside: HashSet<usize> = [h, latch].into_iter().collect();
+        let mut work = vec![latch];
+        // (`h` starts inside, so the walk never goes past it)
+        while let Some(n) = work.pop() {
+            for q in preds(n) {
+                if inside.insert(q) {
+                    work.push(q);
+                }
+            }
+        }
+        (!inside.contains(&other)).then_some(h)
+    }
+
+    /// The loop report ([`super::loop_report`]): the lanes where `stop` holds (stopped by the
+    /// limit of loop `to`) say which program and loop, in a block only they run. The code
+    /// after it goes on in the block after that block (`self.cur`).
+    fn report_limit(&mut self, to: usize, stop: V) {
+        let at = self.begin_guarded(Some(stop));
+        let offset = self.x.p.blocks[to].offset as u32;
+        self.s.report_loop(self.cur, super::by_hash::current_hash(), offset);
+        self.end_guarded(at, &[]);
+    }
+
+    /// Whether count `next` is at or above the iteration limit, in the current block.
+    fn over_limit(&mut self, next: V) -> V {
+        let limit = self.iteration_limit();
+        self.s.m.cmp(self.cur, pred::IUGE, next, limit)
+    }
+
+    /// The count of loop `to`'s next iteration and its comparison with the limit by `p`, made
+    /// in the current block; the caller hands the count to the header's phi.
+    fn count_ahead(&mut self, to: usize, p: u8) -> (V, V) {
         let c = self.cur;
         let (phi, _) = self.counters[&to];
         let one = self.s.m.i32(1);
         let next = self.s.m.bin(c, Bin::Add, phi, one);
+        let limit = self.iteration_limit();
+        let over = self.s.m.cmp(c, p, next, limit);
+        (over, next)
+    }
+
+    /// The iteration limit of this program's loops, as a constant.
+    fn iteration_limit(&mut self) -> V {
         // Per stage unless the switch names one: a loop that never meets its
         // exit (a count read from a buffer the host has not got yet, say)
         // runs to the limit in every lane. A million iterations a pixel
@@ -18134,24 +18302,7 @@ impl<'a> Lower<'a> {
             LOOP_LIMIT => 1 << 12,
             named => named,
         };
-        let limit = self.s.m.i32(limit);
-        let over = self.s.m.cmp(c, p, next, limit);
-        if super::loop_report() {
-            // The loop report: the lanes the limit stops here say which
-            // program and loop, in a block only they run. The back edge
-            // then leaves from the block after it (`self.cur`).
-            let stop = if p == pred::IUGE { over } else { self.s.m.cmp(c, pred::IUGE, next, limit) };
-            let at = self.begin_guarded(Some(stop));
-            let offset = self.x.p.blocks[to].offset as u32;
-            self.s.report_loop(self.cur, super::by_hash::current_hash(), offset);
-            self.end_guarded(at, &[]);
-        }
-        self.counters
-            .get_mut(&to)
-            .expect("header")
-            .1
-            .push((next, self.cur));
-        over
+        self.s.m.i32(limit)
     }
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.
@@ -18194,7 +18345,9 @@ impl<'a> Lower<'a> {
     /// a lane can take on its way there: each step back adds the branch a lane took on that
     /// edge, and a contradiction (a lane that skipped an arm is not one that ran it) leaves
     /// the edge dead. A back edge forgets the branches (the loop redefines their
-    /// conditions); so does a loop's exit, taken at the iteration limit too. A branch the
+    /// conditions); so does a loop's exit, taken at the iteration limit too (also a forward
+    /// branch into a latch of its own that `LARP_LOOP_EXIT` counts, [`Self::folded_latch`]:
+    /// its other side, the loop's exit, takes the lanes the limit stops). A branch the
     /// whole wave takes together (`wide`), and the way out a wave with no lane left takes
     /// behind a branch a stripped form left out ([`Self::exit`]), say nothing of the lane's
     /// own condition. Fewer conditions are weaker, so keeping only the last few stays sound.
@@ -18249,6 +18402,10 @@ impl<'a> Lower<'a> {
                     && self.rpo[not_taken] > self.rpo[q]
                     && !st.wide.contains(&q)
                     && !way
+                    // (`LARP_LOOP_EXIT`: a branch that counts its loop's latch also leaves
+                    // the loop at the limit, whatever its condition says)
+                    && !self.latch_next.contains_key(&taken)
+                    && !self.latch_next.contains_key(&not_taken)
                 {
                     k.clone_from(&known);
                     k.push((when, taken == b));
@@ -19019,6 +19176,87 @@ pub(super) mod int_image_load_tests {
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         }
+    }
+
+    #[test]
+    fn wave32_pixel_ballot_mbcnt_and_readlane_split_halves_on_wave64_only() {
+        // (VictoryX-dev/Revive #146) A wave32 pixel program with a real ballot
+        // (`vcc_lo`), `s_bcnt1`, `s_ff1` + `v_readlane` and `v_mbcnt` of the ballot:
+        // on a host with waves of 64, lanes 32..63 are a second console wave and
+        // take the ballot's second dword, `lane & 31` and `| 32`; on one of 32
+        // nothing of that is emitted.
+        let mut words = Vec::new();
+        words.extend_from_slice(&vop3(0x365, 4, 193, 128, 128)); // v_mbcnt_lo_u32_b32 v4, -1, 0
+        words.push(0x7C00_0000 | (0xC1 << 17) | (4 << 9) | 128); // v_cmp_lt_u32 vcc_lo, 0, v4
+        words.push(0xBE80_0000 | (4 << 16) | (0x0F << 8) | 106); // s_bcnt1_i32_b32 s4, vcc_lo
+        words.push(0xBE80_0000 | (5 << 16) | (0x13 << 8) | 106); // s_ff1_i32_b32 s5, vcc_lo
+        words.extend_from_slice(&vop3(0x360, 6, 256 + 4, 5, 128)); // v_readlane_b32 s6, v4, s5
+        words.extend_from_slice(&vop3(0x365, 5, 106, 128, 128)); // v_mbcnt_lo_u32_b32 v5, vcc_lo, 0
+        words.push(vop1(0x006, 4, 4)); // v_cvt_f32_u32 v4, s4
+        words.push(vop1(0x006, 5, 256 + 5)); // v_cvt_f32_u32 v5, v5
+        words.push(vop1(0x006, 6, 6)); // v_cvt_f32_u32 v6, s6
+        words.extend_from_slice(&[0xF800_180F, 0x0606_0504, S_ENDPGM]);
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 0,
+                db_shader_control: 0,
+                cb_shader_mask: 0,
+                patches: Vec::new(),
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let target = super::SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let lower_for = |host_wave32: bool| {
+            let was = super::TEST_HOST_WAVE32.replace(Some(host_wave32));
+            let lowered = super::lower(&super::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: vec![target.clone()],
+                prims: Vec::new(),
+                mesh_stride: 0,
+            });
+            super::TEST_HOST_WAVE32.set(was);
+            lowered.expect("lower").dxil
+        };
+        let ands = |dxil: &[u8]| {
+            let mut n = 0;
+            dxil_records(dxil, |blk, code, ops| {
+                // FUNCTION_BLOCK INST_BINOP, opcode 10 = and
+                if blk == 12 && code == 2 && ops.get(2) == Some(&10) {
+                    n += 1;
+                }
+            });
+            n
+        };
+        let w64 = lower_for(false);
+        let w32 = lower_for(true);
+        assert_ne!(w64, w32);
+        assert!(ands(&w64) > ands(&w32), "wave64 host: half-wave masks ({} vs {})", ands(&w64), ands(&w32));
     }
 
     pub(super) fn emit_program(native: &NativeProgram, p: &ir::Program) -> Vec<u8> {

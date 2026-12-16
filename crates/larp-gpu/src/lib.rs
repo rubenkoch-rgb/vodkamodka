@@ -16,6 +16,7 @@
 //! `present` (swap chain).
 
 mod submitzones;
+pub mod framemarks;
 mod submitahead;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
@@ -36,6 +37,7 @@ pub mod cardmem;
 mod hostmem;
 mod hudless;
 mod poolheap;
+mod placedrt;
 mod ownedslab;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.

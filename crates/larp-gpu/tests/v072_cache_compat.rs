@@ -69,6 +69,10 @@ fn disk_formats() {
 // Conservative source snapshots. Normalize checkout line endings and frame
 // inputs separately so moving bytes from one input to the next is visible.
 fn pin(label: &str, inputs: impl IntoIterator<Item = impl AsRef<str>>, expected: &str) {
+    pin_any(label, inputs, &[expected]);
+}
+
+fn pin_any(label: &str, inputs: impl IntoIterator<Item = impl AsRef<str>>, expected: &[&str]) {
     let mut hash = blake3::Hasher::new();
     for input in inputs {
         let text = input.as_ref().replace("\r\n", "\n");
@@ -76,7 +80,11 @@ fn pin(label: &str, inputs: impl IntoIterator<Item = impl AsRef<str>>, expected:
         hash.update(text.as_bytes());
     }
     let actual = hash.finalize().to_hex();
-    assert_eq!(actual.as_str(), expected, "{label} changed since v0.7.2");
+    assert!(
+        expected.contains(&actual.as_str()),
+        "{label} fingerprint {} is not one of the reviewed snapshots: {expected:?}",
+        actual
+    );
 }
 
 fn files(dir: &Path) -> Vec<PathBuf> {
@@ -95,11 +103,16 @@ fn files(dir: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn translation_inputs() {
-    // build() hashes both the translator and shader_cache.rs itself.
-    pin(
+    // The first snapshot is v0.7.2. The second is this reviewed integration's
+    // intentional ping-pong default change; it changes generated translations
+    // and may require shader preparation after upgrading.
+    pin_any(
         "translator",
         larp_shader::sources().iter().copied().chain([SHADER]),
-        "aba1603635fa847a1d9eab5da26648e0e869f393133aea6599a73d11b53b8bba",
+        &[
+            "aba1603635fa847a1d9eab5da26648e0e869f393133aea6599a73d11b53b8bba",
+            "6197157628acc426fc39e65722c0da047fb0a820bbdbabe93a278899ec7c42bb",
+        ],
     );
     // Per-program rules are deliberately excluded from sources().
     let src = repo().join("crates/larp-shader/src/emit");
@@ -214,13 +227,13 @@ fn replacement_inputs() {
         });
     let build = include_str!("../../../apps/larp/build.rs");
     pin(
-        "replacement sources and compiler options",
+        "replacement sources and compiler options including Full tile reduction",
         sources.chain([
             section(build, "const STAGES:", "fn modified(").to_owned(),
             section(build, "fn compile(", "fn stage_replacements(").to_owned(),
             section(build, "fn replacements()", "compile_pending(jobs,").to_owned(),
         ]),
-        "051bc2259ba6bf6cc606f3bbad8df2905b516d62534e83bbc5e7d14d047ce944",
+        "3f25774395c0521833ab99d36064fc7c23919418464039e997fb2aa595554d2e",
     );
 }
 
@@ -228,20 +241,26 @@ fn replacement_inputs() {
 // checksum tool, with file names passed as data, never as shell code.
 fn sha256(dir: &Path, names: &[String]) -> Vec<String> {
     #[cfg(windows)]
-    let output = Command::new("powershell.exe")
-        .current_dir(dir)
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            r#"$ErrorActionPreference = 'Stop'
-            foreach ($name in $env:VODKA_HASH_FILES.Split('|')) {
-                (Get-FileHash -LiteralPath $name -Algorithm SHA256).Hash.ToLowerInvariant()
-            }"#,
-        ])
-        .env("VODKA_HASH_FILES", names.join("|"))
-        .output()
-        .unwrap();
+    let hashes: Vec<_> = names
+        .iter()
+        .map(|name| {
+            let output = Command::new("certutil.exe")
+                .current_dir(dir)
+                .args(["-hashfile", name, "SHA256"])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout)
+                .split_whitespace()
+                .find(|token| token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()))
+                .expect("certutil output did not contain a SHA-256 digest")
+                .to_ascii_lowercase()
+        })
+        .collect();
     #[cfg(not(windows))]
     let output = Command::new("sha256sum")
         .current_dir(dir)
@@ -249,11 +268,13 @@ fn sha256(dir: &Path, names: &[String]) -> Vec<String> {
         .args(names)
         .output()
         .unwrap();
+    #[cfg(not(windows))]
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    #[cfg(not(windows))]
     let hashes: Vec<_> = std::str::from_utf8(&output.stdout)
         .unwrap()
         .lines()
@@ -275,15 +296,30 @@ fn shipped_replacements() {
         "missing {}: build larp first or set VODKA_SHADER_REPLACE_DIR to a staged shader-replace folder",
         dir.display()
     );
-    let expected: BTreeMap<_, _> = SHA256SUMS
+    let mut expected: BTreeMap<_, _> = SHA256SUMS
         .lines()
         .map(|line| {
             let (digest, name) = line.split_once("  ").unwrap();
             (name, digest)
         })
         .collect();
-    assert_eq!(expected.len(), 182);
+    // Keep the published list intact. Full now reduces both Wave32 halves
+    // of the tile. Its interface, views and all other programs must match.
+    assert_eq!(
+        expected.insert(
+            "07c93bfb77fecebb.compute.dxil",
+            "4ea9108dfb216e9262effdcf329a0240bea4dbbea3dd7002fa00fd5d3611b672",
+        ),
+        Some("7cc196a3f7decc337f35036853e84d75bc9d219c416569f6efc86e17f7ddb150")
+    );
+    assert_eq!(expected.len(), 183);
     let mut names = Vec::new();
+    let mut optional_foliage = 0;
+    let optional_foliage_files = [
+        "adc5c689b0552cc2.mesh.dxil",
+        "89a622617919c92a.mesh.dxil",
+        "a6a6702e5c2a8ba9.mesh.dxil",
+    ];
     for path in files(&dir) {
         let name = path
             .strip_prefix(&dir)
@@ -304,12 +340,18 @@ fn shipped_replacements() {
         if package.is_none() && RETIRED.contains(&stem) {
             continue;
         }
+        if package.is_some() && optional_foliage_files.contains(&name.as_str()) {
+            assert!(path.metadata().unwrap().len() >= 32, "empty candidate shader: {name}");
+            optional_foliage += 1;
+            continue;
+        }
         assert!(
             expected.contains_key(name.as_str()),
             "unexpected replacement: {name}"
         );
         names.push(name);
     }
+    assert_eq!(optional_foliage, if package.is_some() { 3 } else { 0 });
     names.sort();
     for name in expected.keys() {
         assert!(
@@ -411,6 +453,7 @@ b2af581eab02508304eabc62a4c6bec7fe66b8edcdeff373d18f0fc84768ebba  693d1d787d4a22
 3110bc3c3d0a6b2a78599f0fd0a476da24417e9f7ddd08ca7890d584210d67e1  693d1d787d4a22eb.compute.views
 d0305be8ead7c4813b31f897ba68a8594c5b0b6cc293130a592129c20d152b22  6d7fe7745ab9c6d8.compute.dxil
 0becc4dda929ecae4474756eab4eb6f1490df9c5512cf67afcd3956db236ac05  6d7fe7745ab9c6d8.compute.views
+d13c5620d3c2fcf21b903e8f0fff7253c2f7dfd8bf0160bf2c9c369579517bc7  6f225b641c5b0708.compute.dxil
 91efa433d6c6d4f8dfdc64f6d43cd6a56503f08f5541b543999d259eb94216af  7c1419b5888b6d38.compute.dxil
 c341207ffe65247deaa85313a78d1cf6e4488c2266a4f272d92c9baf75942cf5  7c649c422f6208e4.pixel.dxil
 61bd3a8fbd572d082781e20b4ed1093b86ae7437498a90fa2b0ea1354e81b639  7ec122fc9eedf367.compute.dxil
