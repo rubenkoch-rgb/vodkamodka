@@ -1782,7 +1782,10 @@ impl HostPipeline {
             }
             return Self::build(shaders, g, quad, fallback, next);
         }
-        if root_dwords > larp_shader::emit::ROOT_SIGNATURE_DWORDS {
+        // vodkamodka: with a replaced stage the root signature is still handed to D3D12, which
+        // refuses one past 64 DWORDs, so the pipeline is made again with the translation
+        // (`can_fallback` below) as on VODKA 0.7.1, which had no check of its own here.
+        if root_dwords > larp_shader::emit::ROOT_SIGNATURE_DWORDS && !can_fallback {
             return refuse("root signature still exceeds 64 DWORDs", shaders);
         }
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, flags) {

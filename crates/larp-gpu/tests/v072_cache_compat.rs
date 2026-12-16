@@ -103,16 +103,13 @@ fn files(dir: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn translation_inputs() {
-    // The first snapshot is v0.7.2. The second is this reviewed integration's
-    // intentional ping-pong default change; it changes generated translations
-    // and may require shader preparation after upgrading.
+    // vodkamodka: the VODKA 0.7.1 translator (0585b40) with `emit/compat.rs` under the
+    // 0.7.5 host side. Neither v0.7.2's snapshot (aba16036...) nor the later integration's
+    // (61971576...) nor plain 0.7.1's applies: every translation is made again.
     pin_any(
         "translator",
         larp_shader::sources().iter().copied().chain([SHADER]),
-        &[
-            "aba1603635fa847a1d9eab5da26648e0e869f393133aea6599a73d11b53b8bba",
-            "6197157628acc426fc39e65722c0da047fb0a820bbdbabe93a278899ec7c42bb",
-        ],
+        &["0784904a1a07f40966a5be09c8720141649ecca2c411229d8f1e21dd95d1f54c"],
     );
     // Per-program rules are deliberately excluded from sources().
     let src = repo().join("crates/larp-shader/src/emit");
@@ -128,7 +125,7 @@ fn translation_inputs() {
     pin(
         "per-program rules",
         rules,
-        "898772a691410a2ce5cb5b6f1a71c9db34112bf012cab12c413baccec665b071",
+        "a75f1215ee1be468acd3babb65b153470d6283e657155e562deba150ed1f1161",
     );
 }
 
