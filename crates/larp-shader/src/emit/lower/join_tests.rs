@@ -2,7 +2,7 @@
 
 use super::int_image_load_tests::{image_load_2d, image_program, s_load_dwordx8};
 use crate::emit::lower::{
-    LANE_MASK, Lower, Parts, Shared, TEST_HOST_AMD, TEST_HOST_WAVE32, lower, take_needs, with_lane_pairs,
+    LANE_MASK, Lower, Parts, Shared, TEST_HOST_WAVE32, lower, take_needs, with_lane_pairs,
     with_local_waves, with_split_joins,
 };
 use crate::emit::{WIDENED, emit, shader::HEAP_HANDLES};
@@ -54,15 +54,6 @@ fn check_phi(wave64: bool, host32: bool, threads: u32, retry: bool) {
     take_needs();
     let first = lower(&parts);
     let needs = take_needs();
-    let uav_promoted = crate::emit::promote_bindings_enabled()
-        && crate::emit::abi::promote_table_uavs();
-    let expected = |nonuniform: bool| -> Vec<(bool, bool)> {
-        if uav_promoted {
-            vec![(false, nonuniform)]
-        } else {
-            vec![(false, nonuniform), (false, false)]
-        }
-    };
     if retry {
         assert!(matches!(
             first,
@@ -75,7 +66,7 @@ fn check_phi(wave64: bool, host32: bool, threads: u32, retry: bool) {
     } else {
         first.unwrap();
         assert!(needs.is_empty());
-        assert_eq!(HEAP_HANDLES.take(), expected(true));
+        assert_eq!(HEAP_HANDLES.take(), [(false, true), (false, false)]);
     }
 
     // Check the form actually accepted by the emitter, including its retry.
@@ -89,12 +80,12 @@ fn check_phi(wave64: bool, host32: bool, threads: u32, retry: bool) {
     WIDENED.set(0);
     emit(&c, &native, &p, &st, &io, &res).unwrap();
     assert_eq!(WIDENED.get(), usize::from(retry));
-    assert_eq!(HEAP_HANDLES.take(), expected(!retry));
+    assert_eq!(HEAP_HANDLES.take(), [(false, !retry), (false, false)]);
 
     // The fallback must never requeue itself, even on an eligible host.
     with_split_joins(|| lower(&parts)).unwrap();
     assert!(take_needs().is_empty());
-    assert_eq!(HEAP_HANDLES.take(), expected(true));
+    assert_eq!(HEAP_HANDLES.take(), [(false, true), (false, false)]);
     TEST_HOST_WAVE32.set(previous);
 }
 
@@ -104,19 +95,6 @@ fn only_a_native_single_wave_retries_the_descriptor_phi() {
     check_phi(true, false, 64, true);
     check_phi(true, true, 64, false);
     check_phi(false, true, 64, false);
-}
-
-/// On an AMD host no join is widened (larp-amd PR #419): the programs that retry
-/// elsewhere keep the joined descriptor non-uniform per lane at once.
-#[test]
-fn an_amd_host_keeps_joined_descriptors_per_lane() {
-    let previous = TEST_HOST_AMD.replace(Some(true));
-    check_phi(false, true, 32, false);
-    check_phi(true, false, 64, false);
-    check_phi(true, true, 64, false);
-    TEST_HOST_AMD.set(Some(false));
-    check_phi(false, true, 32, true);
-    TEST_HOST_AMD.set(previous);
 }
 
 // A Select of two loads can carry a waterfall operand. Unlike a Phi it

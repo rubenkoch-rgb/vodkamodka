@@ -96,7 +96,6 @@
 //!   shaders and draws triangle lists with the title's own vertex counts.
 //!   It binds nothing.
 
-mod abi;
 mod alike;
 mod bitcode;
 /// The wave-wide retry of SCC joined behind a per-lane skip, by thread-group size.
@@ -133,22 +132,14 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{
-    host_float_bits, host_max_wave, host_uses_wave32, set_host_max_wave, host_nvidia,
-    set_host_nvidia, promote_bindings_enabled, root_budget_guard, with_promote_cbvs_disabled,
-};
+pub use lower::{host_float_bits, host_max_wave, host_uses_wave32, set_host_max_wave, host_nvidia, set_host_nvidia};
 pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_is_amd, set_host_amd};
-pub use lower::{host_is_rdna2, host_is_rdna4, set_host_rdna2, set_host_rdna4};
+pub use lower::{host_is_rdna2, set_host_rdna2};
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES,
-    PROMOTED_CBV_BASE, PROMOTED_SRV_BASE, PROMOTED_TABLE_SRV_SPACE, ROOT_CBV_SPACE,
-    SAMPLER_SPACE, SHIFT_PACK_SHIFT, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS,
-    SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_STRIDE_CBV, SLOT_TABLES, TABLE_SLOT_MASK,
-    USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_PROMOTED_SRV_SHIFTS,
-    USER_QUAD_MASK, USER_ZERO, USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED,
-    VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit,
-    view_heap_limit, view_title_limit,
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
+    SLOT_STRIDES_COUNT, SLOT_STRIDE_CBV, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
@@ -203,82 +194,6 @@ pub fn loop_report() -> bool {
     })
 }
 
-/// Whether this process runs under Wine (ntdll exports `wine_get_version`), as `larp-gpu`'s
-/// `host::on_wine` tells: the default of the translator switches measured on Windows only.
-fn on_wine() -> bool {
-    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *WINE.get_or_init(|| {
-        #[cfg(windows)]
-        {
-            use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-            // SAFETY: plain lookups in ntdll, always loaded.
-            unsafe {
-                let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
-                !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            false
-        }
-    })
-}
-
-/// What `name` says: `Some(true)` for `1`, `Some(false)` for `0`, `None` otherwise (unset too).
-fn switch_said(name: &str) -> Option<bool> {
-    match std::env::var(name).ok().as_deref().map(str::trim) {
-        Some("1") => Some(true),
-        Some("0") => Some(false),
-        _ => None,
-    }
-}
-
-/// The default of the translator switches measured on an RX 7900 XT under Windows only: on
-/// for an RDNA 3 host (AMD, neither RX 6000 nor RX 9000) on Windows, off elsewhere. Read at
-/// each call, after the host device says its vendor and family, so the cache key and the
-/// translation agree.
-fn rdna3_windows_default() -> bool {
-    lower::host_is_amd()
-        && !lower::host_is_rdna2()
-        && !lower::host_is_rdna4()
-        && !RX_9000.load(std::sync::atomic::Ordering::Relaxed)
-        && !on_wine()
-}
-
-/// `LARP_LOOP_EXIT`: a loop whose back edge is a block of its own (a latch reached from one
-/// branch whose other side leaves the loop) meets its iteration limit ([`loop_limit`]) in that
-/// branch and leaves through the loop's own exit, as a loop whose branch goes straight back
-/// already does, instead of returning from the program at the latch. That return inside each
-/// loop made AMD's compiler keep the values of the whole program live through its loops
-/// (CS_Gather_Classified_19: 256 VGPRs and spills, 144 without). A lane stopped by the limit
-/// then goes on after the loop (a pixel lane is no longer discarded there). On by default on
-/// RDNA 3 under Windows (measured on an RX 7900 XT), off elsewhere and under Wine;
-/// `0` / `1` say otherwise. Part of the translation: the shader cache keys on it
-/// ([`crate::SWITCHES`], and its value as this host takes it). Ported from cool_fox 6becc5fc2.
-pub fn loop_exit() -> bool {
-    static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    let said = *ON.get_or_init(|| switch_said("LARP_LOOP_EXIT"));
-    said.unwrap_or_else(rdna3_windows_default)
-}
-
-/// `LARP_JOIN_EDGES`: empty edge blocks are left out of the module
-/// ([`bitcode::Module::skip_empty_edges`]), so that a loop whose exits all lead to one join
-/// has one exit block, as DXC's code has, not one empty block per exit, which the AMD
-/// compiler joined behind per-lane flags (CS 8cb27ccf 144 -> 72 VGPRs, 57724872 96 -> 45).
-/// Exact: no instruction moves. Off by default (it crashed the RX 7900 XTX driver's compiler
-/// on three decal programs); `0` / `1` say otherwise. Part of the
-/// translation: the shader cache keys on it ([`crate::SWITCHES`], and its value as this host
-/// takes it). Ported from cool_fox 1e316adbe.
-pub fn join_edges() -> bool {
-    static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    // Off unless asked: on an RX 7900 XTX (driver amdxc64, Dec 2026) three decal pixel
-    // programs (624563dd4b610b6c, ed434f9a85e32131, 5011c961c696f7e4) crashed the driver's
-    // compiler (0xc0000005 at amdxc64.dll+0x7380f8) with it on and compiled without it
-    // (`vodka translate --validate --pipelines` over the whole title).
-    let said = *ON.get_or_init(|| switch_said("LARP_JOIN_EDGES"));
-    said.unwrap_or(false)
-}
-
 /// Use the host's float multiply for the legacy multiply family.
 const FAST_MUL_LEGACY: u32 = 256;
 
@@ -287,12 +202,6 @@ const FAST_MUL_LEGACY: u32 = 256;
 /// DXIL intrinsics instead of multi-instruction NaN/signed-zero/software
 /// emulations.
 pub(crate) const FAST_FP: u32 = 512;
-
-/// In a program with a float class check, keep the exact legacy multiply
-/// only where a class check, an ordered or unordered compare, or a strict
-/// output can read the product (its backward cone), and take the host
-/// multiply elsewhere as programs without a check do.
-pub(crate) const CLASS_CONE_MUL: u32 = 16384;
 
 static RX_9000: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -337,11 +246,6 @@ pub fn set_host_rx_9000(vendor: u32, device: u32) -> bool {
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
-///
-/// On an AMD host with `LARP_SHADER_OPT` unset, `FAST_MUL_LEGACY` is left out and `FAST_FP`
-/// emits safe fast-math flags (`0x19`: `UnsafeAlgebra | nsz | arcp`, without `nnan`/`ninf`)
-/// ([`amd_strict_fp`]): it is read at each call, after the host device says its vendor, so the
-/// cache key and the translation agree.
 pub fn shader_opt() -> u32 {
     // A tool may ask before a device is selected. Cache the parsed options,
     // then choose the effective mask for both translation and the cache key.
@@ -353,7 +257,7 @@ pub fn shader_opt() -> u32 {
     });
     if !host_is_amd() {
         passes.other
-    } else if RX_9000.load(std::sync::atomic::Ordering::Relaxed) || lower::host_is_rdna4() {
+    } else if RX_9000.load(std::sync::atomic::Ordering::Relaxed) {
         passes.rx_9000
     } else {
         passes.radeon
@@ -377,29 +281,6 @@ impl ShaderPasses {
     }
 }
 
-/// Whether an AMD host uses NaN/Inf-safe fast float math: `FAST_FP` emits `0x19`
-/// (`UnsafeAlgebra | nsz | arcp`) instead of `0x1f`, and `FAST_MUL_LEGACY` stays off.
-/// With `nnan`/`ninf` and `FAST_MUL_LEGACY`, `amdxc64.dll` optimized NaN/Inf guards away
-/// and turned `0 * Inf` into NaN (black patches in shade on RX 6000/7000, vodka-rdna
-/// #22, #23, #38); the safe form keeps the speed without them (vodka-rdna 1.4.0, 72a4ee1).
-/// RX 9000 (RDNA 4) keeps full fast math. `LARP_AMD_FAST_FP=1` keeps full fast math on
-/// any AMD card, `=0` turns fast float math off entirely (VODKA 0.7.1's Radeon default).
-pub fn amd_strict_fp() -> bool {
-    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    let asked = *ASKED.get_or_init(|| lighting_override(std::env::var("LARP_AMD_FAST_FP").ok().as_deref()));
-    strict_fp_for(
-        lower::host_is_amd(),
-        lower::host_is_rdna4() || RX_9000.load(std::sync::atomic::Ordering::Relaxed),
-        asked,
-    )
-}
-
-/// [`amd_strict_fp`] of a host (`is_amd`, `rdna4`: an RX 9000 card) and `LARP_AMD_FAST_FP`
-/// as read (`keep_fast`): safe form on AMD cards but RDNA 4 unless the switch says.
-fn strict_fp_for(is_amd: bool, rdna4: bool, keep_fast: Option<bool>) -> bool {
-    is_amd && !keep_fast.unwrap_or(rdna4)
-}
-
 fn lighting_override(value: Option<&str>) -> Option<bool> {
     match value?.trim() {
         s if s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true") => Some(true),
@@ -417,19 +298,11 @@ fn shader_passes(value: Option<&str>, amd_fast: Option<&str>, amd: bool) -> u32 
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP | CLASS_CONE_MUL;
-    // Radeon (vodkamodka, from vodka-rdna 1.4.0): NaN/Inf-safe fast float math
-    // (`FAST_FP` with `0x19`, see [`amd_strict_fp`]); no `FAST_MUL_LEGACY` or
-    // `CLASS_CONE_MUL` (VODKA 0.7.3 keeps both off on AMD) by default;
-    // `LARP_AMD_FAST_FP=1` everything, `=0` VODKA's conservative mask.
-    let default = match (amd, lighting_override(amd_fast)) {
-        (false, _) | (true, Some(true)) => all,
-        // vodkamodka: with the switch unset a Radeon gets VODKA 0.7.1's conservative
-        // mask (no fast float math at all); `LARP_AMD_FAST_FP=safe` keeps the 0x19 form.
-        (true, Some(false)) | (true, None) if !amd_fast.is_some_and(|v| v.trim().eq_ignore_ascii_case("safe")) => {
-            all & !(FAST_FP | FAST_MUL_LEGACY | CLASS_CONE_MUL)
-        }
-        (true, _) => all & !(FAST_MUL_LEGACY | CLASS_CONE_MUL),
+    let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP;
+    let default = if amd && lighting_override(amd_fast) != Some(true) {
+        all & !(FAST_FP | FAST_MUL_LEGACY)
+    } else {
+        all
     };
     parsed.map_or(default, |n| n & all)
 }
@@ -461,15 +334,10 @@ fn fast_fp_is_on_by_default_and_can_be_disabled() {
 #[test]
 fn amd_lighting_masks_only_fast_math_unless_explicitly_requested() {
     let all = shader_passes(None, None, false);
-    let strict = all & !(FAST_FP | FAST_MUL_LEGACY | CLASS_CONE_MUL);
+    let strict = all & !(FAST_FP | FAST_MUL_LEGACY);
     assert_ne!(strict, all);
     for mask in [None, Some(""), Some("bogus")] {
-        // vodkamodka: unset (or unreadable) keeps NaN/Inf-safe FAST_FP on AMD.
-        for fast in [None, Some("typo")] {
-            assert_eq!(shader_passes(mask, fast, true), all & !(FAST_MUL_LEGACY | CLASS_CONE_MUL));
-            assert_eq!(shader_passes(mask, fast, false), all);
-        }
-        for fast in [Some("0"), Some(" OFF "), Some("false")] {
+        for fast in [None, Some("0"), Some(" OFF "), Some("false"), Some("typo")] {
             assert_eq!(shader_passes(mask, fast, true), strict);
             assert_eq!(shader_passes(mask, fast, false), all);
         }
@@ -492,7 +360,7 @@ fn rx_9000_passes_preserve_the_release_mask_and_honor_explicit_settings() {
         assert!(!rx_9000_device(0x1002, id));
     }
     let all = shader_passes(None, None, false);
-    let strict = all & !(FAST_FP | FAST_MUL_LEGACY | CLASS_CONE_MUL);
+    let strict = all & !(FAST_FP | FAST_MUL_LEGACY);
     for mask in [None, Some(""), Some("bad")] {
         for fast in [None, Some(""), Some("invalid"), Some("1"), Some(" ON ")] {
             assert_eq!(ShaderPasses::new(mask, fast).rx_9000, all);
@@ -593,62 +461,11 @@ pub struct HostShader {
     /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
     /// raw handles of it, which take the dword either way, or none.
     pub slot_views: Vec<(u8, u32)>,
-    /// Static table-bound constant buffers promoted to native root CBVs
-    /// (`b<b_reg>` in [`ROOT_CBV_SPACE`]): `(b_reg, table_root_slot, table_entry_index)`.
-    pub promoted_cbvs: Vec<(u8, u8, u32)>,
-    /// Static read-only constant-offset table buffer SRVs promoted to native root
-    /// SRVs (`t<t_reg>` in [`ROOT_CBV_SPACE`]):
-    /// `(t_reg, table_root_slot, table_entry_index, max_bytes)`.
-    pub promoted_srvs: Vec<(u8, u8, u32, u32)>,
-    /// Static read-only table SRVs (dynamic-offset raw buffers and textures/typed buffers)
-    /// promoted to 1-DWORD native root descriptor tables (`t<t_reg>` in
-    /// [`PROMOTED_TABLE_SRV_SPACE`]):
-    /// `(t_reg, table_root_slot, table_entry_index, dxil_shape)` where `dxil_shape` is
-    /// `1,2,4,5,6,7,10,11` with bit `0x80` set for unsigned-integer typed views.
-    pub promoted_table_srvs: Vec<(u8, u8, u32, u8)>,
-    /// How many of [`Self::promoted_table_srvs`], counted from its end, share
-    /// one root descriptor table (a *bundle*, `LARP_BUNDLE_TABLE_SRVS`).
-    pub promoted_bundle: u8,
-    /// Sampler tables bound as root descriptor tables (`s<s_reg>..` in
-    /// [`PROMOTED_TABLE_SRV_SPACE`], `LARP_PROMOTE_SAMPLERS`):
-    /// `(first_s_reg, table_root_slot, first_entry, count)`.
-    pub promoted_samplers: Vec<(u8, u8, u32, u8)>,
-    /// Static table UAVs promoted to a 1-DWORD root descriptor table
-    /// (`u<u_reg>` in [`PROMOTED_TABLE_SRV_SPACE`], `LARP_PROMOTE_TABLE_UAVS`):
-    /// `(u_reg, table_root_slot, table_entry_index, dxil_shape)`.
-    pub promoted_table_uavs: Vec<(u8, u8, u32, u8)>,
-    /// Number of planned raw table SRVs (`t0..t(base-1)`) ahead of any promoted
-    /// raw table UAVs in `USER_PROMOTED_SRV_SHIFTS`.
-    pub raw_uav_shift_base: u8,
-    /// True when non-heap [`SLOT_TABLES`] words pack `(shift >> 2)` in bits
-    /// `28..29` (`SHIFT_PACK_SHIFT`).
-    pub packed_shifts: bool,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
 /// its table.
 pub const EVERY_ENTRY: u32 = u32::MAX;
-
-/// The most DWORDs a D3D12 root signature holds.
-pub const ROOT_SIGNATURE_DWORDS: u32 = 64;
-
-/// The most root-signature DWORDs one stage's parameters may take while it
-/// carries promoted bindings (`LARP_ROOT_BUDGET_GUARD`).
-pub fn stage_root_cap(stage: HwStage) -> u32 {
-    match stage {
-        HwStage::Cs => ROOT_SIGNATURE_DWORDS,
-        HwStage::Ps => 36,
-        _ => 28,
-    }
-}
-
-/// The root-signature DWORDs of one stage's parameters as `larp-gpu`
-/// declares them (`pipeline/host.rs`).
-pub fn root_dwords_of(user_dwords: u32, root_cbvs: &[u8], root_srvs: &[u8], root_uavs: &[u8], tables: u32) -> u32 {
-    let srvs: u32 = root_srvs.iter().map(|&s| if s == SLOT_TABLES { 1 } else { 2 }).sum();
-    let uavs: u32 = root_uavs.iter().map(|&s| if s < 64 { 1 } else { 2 }).sum();
-    user_dwords + 2 * root_cbvs.len() as u32 + srvs + uavs + tables
-}
 
 impl HostShader {
     /// Size of the user-data buffer the shader declares, in dwords (a
@@ -662,58 +479,6 @@ impl HostShader {
             .unwrap_or(0);
         n.next_multiple_of(4)
     }
-
-    /// The root-signature DWORDs this stage's parameters take ([`root_dwords_of`]).
-    pub fn root_dwords(&self) -> u32 {
-        root_dwords_of(
-            self.user_data_dwords(),
-            &self.root_cbvs,
-            &self.root_srvs,
-            &self.root_uavs,
-            promoted_tables_of(
-                self.promoted_table_srvs.len(),
-                self.promoted_bundle,
-                self.promoted_samplers.len(),
-                self.promoted_table_uavs.len(),
-            ),
-        )
-    }
-
-    /// The entries of [`Self::promoted_table_srvs`] that have a root
-    /// descriptor table each, and those of the bundle ([`Self::promoted_bundle`]).
-    pub fn table_srv_split(&self) -> (&[(u8, u8, u32, u8)], &[(u8, u8, u32, u8)]) {
-        let n = self.promoted_table_srvs.len();
-        let bundled = bundle_len(n, self.promoted_bundle);
-        self.promoted_table_srvs.split_at(n - bundled)
-    }
-
-    /// The bundle's range: its first register and its descriptor count.
-    pub fn bundle_range(&self) -> Option<(u8, u8)> {
-        let (_, bundled) = self.table_srv_split();
-        let (first, last) = (bundled.first()?.0, bundled.last()?.0);
-        Some((first, last.checked_sub(first)?.checked_add(1)?))
-    }
-
-    /// Whether any binding of the stage was promoted out of its tables.
-    pub fn has_promotions(&self) -> bool {
-        !(self.promoted_cbvs.is_empty()
-            && self.promoted_srvs.is_empty()
-            && self.promoted_table_srvs.is_empty()
-            && self.promoted_samplers.is_empty()
-            && self.promoted_table_uavs.is_empty())
-    }
-}
-
-/// How many of `n` promoted table SRVs a bundle of `bundle` holds.
-pub fn bundle_len(n: usize, bundle: u8) -> usize {
-    let b = usize::from(bundle).min(n);
-    if b >= 2 { b } else { 0 }
-}
-
-/// The root descriptor tables the promoted bindings take, a DWORD each.
-pub fn promoted_tables_of(table_srvs: usize, bundle: u8, samplers: usize, table_uavs: usize) -> u32 {
-    let bundled = bundle_len(table_srvs, bundle);
-    (table_srvs - bundled + usize::from(bundled != 0) + samplers + usize::from(table_uavs != 0)) as u32
 }
 
 /// One dword of user data and the root parameter that fills it.
@@ -766,44 +531,6 @@ fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
     translate_built(&c, &native, &p)
 }
 
-/// A pixel variant paired only with a reduced mesh output signature.
-/// Preserve the normal and quad variants' original interpolation and ABI.
-pub fn link_pixel(original: &[u8], quad: bool, lean: bool) -> Result<HostShader, ShaderError> {
-    lower::with_linked_pixel(|| {
-        let emit = || if quad { translate_quad_masked(original) } else { translate(original) };
-        if lean { with_promote_cbvs_disabled(emit) } else { emit() }
-    })
-}
-
-/// Oversized mesh stages cache a depth-only form. A color pipeline must
-/// link these against its actual pixel signature before PSO creation. Keep
-/// the same root ABI and never infer reachability from a shader hash.
-pub fn link_mesh(
-    original: &[u8], cached: &[u8], pixel: &[u8], lean: bool,
-) -> Result<Option<HostShader>, ShaderError> {
-    let element_count = |bytes: &[u8]| -> Result<u32, ShaderError> {
-        let c = Container::parse(bytes)?;
-        c.part(FourCC::OSG1).map_or(Ok(0), |part| crate::dxbc::u32_at(part.data, 0))
-    };
-    if element_count(original)? <= element_count(cached)? {
-        return Ok(None);
-    }
-    let ps = Container::parse(pixel)?;
-    let mut inputs = Vec::new();
-    if let Some(part) = ps.part(FourCC::ISG1) {
-        inputs = signature(part.data)?;
-        let base = crate::dxbc::u32_at(part.data, 4)? as usize;
-        for (i, input) in inputs.iter_mut().enumerate() {
-            input.usage = part.data.get(base + 32 * i + 25)
-                .ok_or(ShaderError::Malformed("missing pixel usage"))? >> input.col;
-        }
-    }
-    lower::with_mesh_inputs(inputs, || {
-        let emit = || translate(original);
-        if lean { with_promote_cbvs_disabled(emit) } else { emit() }
-    }).map(Some)
-}
-
 /// [`translate`] of a pixel program's container, as the variant that takes the
 /// quad sample mask: the program begins by killing every pixel whose bit of the
 /// [`USER_QUAD_MASK`] dword is clear, and is depth-tested after it runs
@@ -852,14 +579,6 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         half_accesses: 0,
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
-        promoted_cbvs: Vec::new(),
-        promoted_srvs: Vec::new(),
-        promoted_table_srvs: Vec::new(),
-        promoted_bundle: 0,
-        promoted_samplers: Vec::new(),
-        promoted_table_uavs: Vec::new(),
-        raw_uav_shift_base: 0,
-        packed_shifts: false,
         lds_meetings: [0; 2],
     })
 }
@@ -946,9 +665,8 @@ pub fn no_live_quads() -> bool {
 /// translated with every lane going on past the kill, the killed ones until the export
 /// ([`lower::with_kills_going_on`]), instead of with the killed lanes leaving at the kill.
 /// `0`, `all`, `rdna-exclusions` or a list of program hashes ([`read_kills_go_on`]). Unset, it takes every such
-/// program on an AMD card but an RX 6000 one ([`kills_go_on_default`]), save those in
-/// [`KILLS_LEAVE_BY_DEFAULT`]; on another card it takes none, whatever it says
-/// ([`kills_go_on_takes`]). `0` gives the translations from
+/// program on an AMD card but an RX 6000 one ([`kills_go_on_default`]); on another card it
+/// takes none, whatever it says ([`kills_go_on_takes`]). `0` gives the translations from
 /// before this form: the switch to set where the form removes the device.
 ///
 /// With the killed lanes leaving at the kill, the lanes beside them lose their quad partners:
@@ -959,8 +677,7 @@ pub fn no_live_quads() -> bool {
 /// does where AMD's Windows driver removed the device (larp #353).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum KillsGoOn {
-    /// Not set, or not readable: every such program where [`kills_go_on_default`] holds, but
-    /// those in [`KILLS_LEAVE_BY_DEFAULT`].
+    /// Not set, or not readable: every such program where [`kills_go_on_default`] holds.
     ByHost,
     /// Keep the host policy except on five reported AMD driver hangs.
     RdnaExclusions,
@@ -985,13 +702,6 @@ const RDNA_DISCARD_PROGRAMS: [u64; 5] = [
     0xb375_6505_5f2f_7d3b,
     0xc10e_7d95_d826_6d2a,
 ];
-
-/// The pixel programs whose killed lanes leave at the kill on an AMD host unless
-/// `LARP_KILLS_GO_ON` names them (`all`, a list). With every lane going on, the tinted glass
-/// of cars and their sunroofs, `c5d4ff74b695d1f2` (with mesh `3b408d7e675fddc5`), shows dark
-/// 2x2 quads that flicker, the more at a grazing angle and while the camera turns: RX 9070 XT
-/// (RDNA 4), Windows, vodka #1926. Leaving at the kill, it draws as it should there.
-const KILLS_LEAVE_BY_DEFAULT: [u64; 1] = [0xc5d4_ff74_b695_d1f2];
 
 /// [`KillsGoOn`] of a `LARP_KILLS_GO_ON` value, and the entries of a list that are no program
 /// hash and no word for every program, as written (for the log, [`kills_go_on_unread`]).
@@ -1038,42 +748,24 @@ fn read_kills_go_on(value: Option<&str>) -> (KillsGoOn, Vec<String>) {
     (asked, unread)
 }
 
-/// Pixel programs known to cause `0x887A0006` device removals on AMD Windows drivers
-/// (`amdxc64.dll`) unless killed lanes exit immediately (`without_live_quads`):
-/// `larp` #353, `larp-amd` #119, #476, #479, #493, #526, and RX 9070 XT reports on
-/// `vodka-rdna` v1.3.0–v1.3.2 (`b37565055f2f7d3b` in list 28).
-#[cfg(test)]
-const AMD_UNSAFE_KILLS_GO_ON: [u64; 5] = RDNA_DISCARD_PROGRAMS;
-
 impl KillsGoOn {
     /// Whether the pixel program `hash` has every lane go on past its kills, where `default`
     /// is what unset says ([`kills_go_on_default`]).
     fn takes(&self, default: bool, hash: u64) -> bool {
         match self {
-            // vodkamodka: on AMD the five device-removing pixel programs keep their kills by
-            // default (vodka-rdna 1.3.3 RX 7000 / RX 9000 0x887A0006 fix); VODKA 0.7.1 only
-            // does so with LARP_KILLS_GO_ON=rdna-exclusions.
-            // vodkamodka 0.7.3-amd.2: the tinted car glass (VODKA PR #1928) leaves at the kill
-            // too, under both.
-            KillsGoOn::ByHost | KillsGoOn::RdnaExclusions => {
-                default
-                    && !KILLS_LEAVE_BY_DEFAULT.contains(&hash)
-                    && !RDNA_DISCARD_PROGRAMS.contains(&hash)
-            }
+            KillsGoOn::ByHost => default,
+            KillsGoOn::RdnaExclusions => default && !RDNA_DISCARD_PROGRAMS.contains(&hash),
             KillsGoOn::None => false,
             KillsGoOn::All => true,
             KillsGoOn::Named(named) => named.binary_search(&hash).is_ok(),
         }
     }
 
-    /// What the translation cache keys: nothing when no program is taken. Unset and
-    /// `rdna-exclusions` key `rdna-exclusions+glass`: they leave out [`RDNA_DISCARD_PROGRAMS`]
-    /// and [`KILLS_LEAVE_BY_DEFAULT`], which `all` takes.
+    /// What the translation cache keys: nothing when no program is taken.
     fn key(&self, default: bool) -> Option<String> {
         match self {
-            // Takes only on an AMD host, where ByHost keeps the exclusions (see `takes`).
-            KillsGoOn::ByHost => default.then(|| "rdna-exclusions+glass".to_owned()),
-            KillsGoOn::RdnaExclusions => default.then(|| "rdna-exclusions+glass".to_owned()),
+            KillsGoOn::ByHost => default.then(|| "all".to_owned()),
+            KillsGoOn::RdnaExclusions => default.then(|| "rdna-exclusions".to_owned()),
             KillsGoOn::None => None,
             KillsGoOn::All => Some("all".to_owned()),
             KillsGoOn::Named(named) => {
@@ -1124,13 +816,6 @@ pub fn rdna2_device(device: u32) -> bool {
     device != 0x73F0 && matches!(device, 0x73A0..=0x73FF | 0x7420..=0x743F)
 }
 
-/// Whether the PCI device id `device` of an AMD (`0x1002`) adapter is an RDNA 4 card (RX 9000,
-/// discrete): Navi 48 (RX 9070 XT, 9070, 9070 GRE: `0x7550`-`0x755F`) and Navi 44 (RX 9060 XT,
-/// 9060: `0x7590`-`0x759F`), as Linux's `amdgpu` lists them.
-pub fn rdna4_device(device: u32) -> bool {
-    matches!(device, 0x7550..=0x755F | 0x7590..=0x759F)
-}
-
 /// The entries of `LARP_KILLS_GO_ON` that were not read (no program hash, no word for every
 /// program), as written: for the log, which this crate does not write.
 pub fn kills_go_on_unread() -> &'static [String] {
@@ -1138,7 +823,7 @@ pub fn kills_go_on_unread() -> &'static [String] {
 }
 
 /// `LARP_KILLS_GO_ON` as it comes out on this host, for the translation cache's key and the
-/// log: `default` (an AMD card's), `all`, a list of hashes, or nothing where it changes
+/// log: `all` (an AMD card's default included), a list of hashes, or nothing where it changes
 /// no translation ([`kills_go_on_key_of`]), so the keys of the hosts and runs it changes
 /// nothing for stay as they were.
 pub fn kills_go_on_key() -> Option<String> {
@@ -2069,14 +1754,6 @@ fn emit_program(
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
-        promoted_cbvs: l.promoted_cbvs,
-        promoted_srvs: l.promoted_srvs,
-        promoted_table_srvs: l.promoted_table_srvs,
-        promoted_bundle: l.promoted_bundle,
-        promoted_samplers: l.promoted_samplers,
-        promoted_table_uavs: l.promoted_table_uavs,
-        raw_uav_shift_base: l.raw_uav_shift_base,
-        packed_shifts: l.packed_shifts,
     };
     Ok((
         Form {
@@ -2244,8 +1921,7 @@ mod kills_go_on_tests {
         assert!(unread.is_empty());
         assert_eq!(policy, KillsGoOn::RdnaExclusions);
         for hash in super::RDNA_DISCARD_PROGRAMS {
-            // vodkamodka: unset keeps the exclusions on AMD too.
-            assert!(!kills_go_on_takes(&KillsGoOn::ByHost, true, true, hash));
+            assert!(kills_go_on_takes(&KillsGoOn::ByHost, true, true, hash));
             assert!(!kills_go_on_takes(&policy, true, true, hash));
             assert!(kills_go_on_takes(&KillsGoOn::All, true, true, hash));
             assert!(kills_go_on_takes(&KillsGoOn::Named(vec![hash]), true, true, hash));
@@ -2254,56 +1930,23 @@ mod kills_go_on_tests {
         assert!(kills_go_on_takes(&policy, true, true, other));
         assert!(!kills_go_on_takes(&policy, true, false, other));
         assert!(!kills_go_on_takes(&policy, false, true, other));
-        assert_eq!(kills_go_on_key_of(true, &policy, true, true).as_deref(), Some("rdna-exclusions+glass"));
+        assert_eq!(kills_go_on_key_of(true, &policy, true, true).as_deref(), Some("rdna-exclusions"));
         assert_eq!(kills_go_on_key_of(false, &policy, true, true), None);
         assert_eq!(kills_go_on_key_of(true, &policy, false, true), None);
         assert_eq!(kills_go_on_key_of(true, &policy, true, false), None);
     }
 
-    /// The tinted glass (vodka #1926) leaves at the kill on an AMD host unless the switch names
-    /// it: unset and `rdna-exclusions` leave it out, `all` and a list with it take it. Unset and
-    /// `all` take the same other programs but are told apart in the cache's key.
-    #[test]
-    fn tinted_glass_leaves_at_the_kill_unless_asked_for() {
-        let glass = 0xc5d4_ff74_b695_d1f2;
-        assert!(super::KILLS_LEAVE_BY_DEFAULT.contains(&glass));
-        for value in [None, Some(""), Some("rdna-exclusions"), Some("of")] {
-            let (asked, _) = read_kills_go_on(value);
-            assert!(!kills_go_on_takes(&asked, true, true, glass), "{value:?}");
-            assert!(kills_go_on_takes(&asked, true, true, A + 1), "{value:?}");
-        }
-        for value in [
-            "all",
-            "1",
-            "c5d4ff74b695d1f2",
-            "0xC5D4FF74B695D1F2,c10e7d95d8266d2a",
-        ] {
-            let (asked, _) = read_kills_go_on(Some(value));
-            assert!(kills_go_on_takes(&asked, true, true, glass), "{value:?}");
-        }
-        let (off, _) = read_kills_go_on(Some("0"));
-        assert!(!kills_go_on_takes(&off, true, true, glass));
-        let unset = kills_go_on_key_of(true, &KillsGoOn::ByHost, true, true);
-        let all = kills_go_on_key_of(true, &KillsGoOn::All, true, true);
-        assert_ne!(unset, all);
-    }
-
-    /// `LARP_KILLS_GO_ON` unset takes every program on an AMD host (but an RX 6000 one) but
-    /// those it leaves by default, and the cache keys `default` there. `0` and its other words
-    /// take none and are in no key, so a run with them is translated as before the form. A list
-    /// takes the programs it names.
+    /// `LARP_KILLS_GO_ON` unset takes every program on an AMD host (but an RX 6000 one), and
+    /// the cache keys `all` there. `0` and its other words take none and are in no key, so a
+    /// run with them is translated as before the form. A list takes the programs it names.
     #[test]
     fn kills_go_on_is_an_amd_hosts_default_and_zero_turns_it_off() {
-        const SAFE: u64 = 0x1111_2222_3333_4444;
         for unset in [None, Some(""), Some("  ")] {
             let (asked, unread) = read_kills_go_on(unset);
             assert_eq!(asked, KillsGoOn::ByHost, "{unset:?}");
             assert!(unread.is_empty(), "{unset:?}");
-            assert!(kills_go_on_takes(&asked, true, true, SAFE), "{unset:?}");
-            for &unsafe_hash in &super::AMD_UNSAFE_KILLS_GO_ON {
-                assert!(!kills_go_on_takes(&asked, true, true, unsafe_hash), "{unset:?} {unsafe_hash:016x}");
-            }
-            assert_eq!(asked.key(true).as_deref(), Some("rdna-exclusions+glass"), "{unset:?}");
+            assert!(kills_go_on_takes(&asked, true, true, A) && kills_go_on_takes(&asked, true, true, B), "{unset:?}");
+            assert_eq!(asked.key(true).as_deref(), Some("all"), "{unset:?}");
         }
         for off in ["0", "off", " NONE ", "false", "no"] {
             let (asked, unread) = read_kills_go_on(Some(off));
@@ -2338,7 +1981,7 @@ mod kills_go_on_tests {
         for value in [None, Some("all"), Some("0"), Some("c10e7d95d8266d2a"), Some("of")] {
             assert_eq!(key(false, value, true), None, "{value:?}");
         }
-        assert_eq!(key(true, None, true).as_deref(), Some("rdna-exclusions+glass"));
+        assert_eq!(key(true, None, true).as_deref(), Some("all"));
         assert_eq!(key(true, Some("all"), true).as_deref(), Some("all"));
         assert_eq!(key(true, Some("0"), true), None);
         let list = key(true, Some("c10e7d95d8266d2a,0x43FC2AF1F70920F1"), true);
@@ -2378,11 +2021,9 @@ mod kills_go_on_tests {
     /// `all` included, so the translations of that host are the ones it has without the form.
     #[test]
     fn kills_go_on_takes_programs_on_an_amd_host_only() {
-        const SAFE: u64 = 0x1111_2222_3333_4444;
         for value in [None, Some("all"), Some("1"), Some("c10e7d95d8266d2a"), Some("all,c10e7d95d8266d2a")] {
             let (asked, _) = read_kills_go_on(value);
-            let target = if value == Some("c10e7d95d8266d2a") { A } else { SAFE };
-            assert!(kills_go_on_takes(&asked, true, true, target), "{value:?}");
+            assert!(kills_go_on_takes(&asked, true, true, A), "{value:?}");
             for default in [false, true] {
                 assert!(
                     !kills_go_on_takes(&asked, false, default, A) && !kills_go_on_takes(&asked, false, default, B),
@@ -2397,12 +2038,11 @@ mod kills_go_on_tests {
     /// the log: the mistake is not passed over in silence.
     #[test]
     fn kills_go_on_names_the_entries_it_did_not_read() {
-        const SAFE: u64 = 0x1111_2222_3333_4444;
         for (value, entry) in [("of", "of"), ("c10e7d95d8266d2a, XYZ", "XYZ"), ("c10e7d95", "c10e7d95")] {
             let (asked, unread) = read_kills_go_on(Some(value));
             assert_eq!(asked, KillsGoOn::ByHost, "{value:?}");
             assert_eq!(unread, [entry], "{value:?}");
-            assert!(kills_go_on_takes(&asked, true, true, SAFE) && !kills_go_on_takes(&asked, false, true, SAFE), "{value:?}");
+            assert!(kills_go_on_takes(&asked, true, true, A) && !kills_go_on_takes(&asked, false, true, A), "{value:?}");
         }
         let (asked, unread) = read_kills_go_on(Some("all,Junk"));
         assert_eq!(asked, KillsGoOn::All);
@@ -2422,38 +2062,6 @@ mod kills_go_on_tests {
         for other in [0x731F, 0x744C, 0x747E, 0x7480, 0x73F0, 0x7550, 0x164E, 0x739F, 0x7400, 0x741F, 0x7440] {
             assert!(!rdna2_device(other), "{other:#06x}");
         }
-    }
-
-    /// RX 9000 cards by their device ids, and the cards beside them that are not.
-    #[test]
-    fn rdna4_cards_are_told_by_device_id() {
-        // RX 9070 XT / 9070 (Navi 48), RX 9060 XT (Navi 44); the ends of the ranges.
-        for rdna4 in [0x7550, 0x7551, 0x7590, 0x755F, 0x759F] {
-            assert!(super::rdna4_device(rdna4), "{rdna4:#06x}");
-        }
-        // RX 6800 XT, 6600 (RDNA 2), 7900 XTX, 7600 (RDNA 3), Raphael's graphics; the ids
-        // just outside the ranges.
-        for other in [0x73BF, 0x73FF, 0x744C, 0x7480, 0x164E, 0x754F, 0x7560, 0x758F, 0x75A0] {
-            assert!(!super::rdna4_device(other), "{other:#06x}");
-        }
-    }
-
-    /// Strict float math is the AMD default but on RDNA 4, and `LARP_AMD_FAST_FP` overrides
-    /// either way; other vendors never take it.
-    #[test]
-    fn strict_fp_is_off_by_default_on_rdna4_only() {
-        use super::{lighting_override as read_amd_fast_fp, strict_fp_for};
-        assert!(strict_fp_for(true, false, None));
-        assert!(!strict_fp_for(true, true, None));
-        assert!(!strict_fp_for(true, false, Some(true)));
-        assert!(strict_fp_for(true, true, Some(false)));
-        assert!(!strict_fp_for(false, false, Some(false)));
-        assert!(!strict_fp_for(false, true, None));
-        assert_eq!(read_amd_fast_fp(Some(" 1 ")), Some(true));
-        assert_eq!(read_amd_fast_fp(Some("0")), Some(false));
-        assert_eq!(read_amd_fast_fp(Some("yes")), None);
-        assert_eq!(read_amd_fast_fp(Some("on")), Some(true));
-        assert_eq!(read_amd_fast_fp(None), None);
     }
 }
 
@@ -2479,14 +2087,6 @@ mod paired_retry_tests {
             lds_meetings: [0; 2],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
-            promoted_cbvs: Vec::new(),
-            promoted_srvs: Vec::new(),
-            promoted_table_srvs: Vec::new(),
-            promoted_bundle: 0,
-            promoted_samplers: Vec::new(),
-            promoted_table_uavs: Vec::new(),
-            raw_uav_shift_base: 0,
-            packed_shifts: false,
         }
     }
 
