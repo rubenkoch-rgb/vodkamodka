@@ -2565,9 +2565,11 @@ fn lighting_boost_enabled() -> bool {
 fn lighting_split_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        !matches!(
+        // vodkamodka: off unless asked for (`=1`); the builds without the split
+        // show no frame-to-frame flicker on the RX 7900 XTX.
+        matches!(
             std::env::var("LARP_LIGHTING_SPLIT").ok().as_deref().map(str::trim),
-            Some("0" | "false" | "off" | "no")
+            Some("1" | "true" | "on" | "yes")
         )
     })
 }
@@ -2609,9 +2611,11 @@ fn rt_phase_boost_enabled() -> bool {
 fn p11_split_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        !matches!(
+        // vodkamodka: off unless asked for (`=1`); the builds without the split
+        // show no frame-to-frame flicker on the RX 7900 XTX.
+        matches!(
             std::env::var("LARP_P11_SPLIT").ok().as_deref().map(str::trim),
-            Some("0" | "false" | "off" | "no")
+            Some("1" | "true" | "on" | "yes")
         )
     })
 }

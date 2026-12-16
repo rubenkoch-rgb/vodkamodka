@@ -424,8 +424,12 @@ fn shader_passes(value: Option<&str>, amd_fast: Option<&str>, amd: bool) -> u32 
     // `LARP_AMD_FAST_FP=1` everything, `=0` VODKA's conservative mask.
     let default = match (amd, lighting_override(amd_fast)) {
         (false, _) | (true, Some(true)) => all,
-        (true, Some(false)) => all & !(FAST_FP | FAST_MUL_LEGACY | CLASS_CONE_MUL),
-        (true, None) => all & !(FAST_MUL_LEGACY | CLASS_CONE_MUL),
+        // vodkamodka: with the switch unset a Radeon gets VODKA 0.7.1's conservative
+        // mask (no fast float math at all); `LARP_AMD_FAST_FP=safe` keeps the 0x19 form.
+        (true, Some(false)) | (true, None) if !amd_fast.is_some_and(|v| v.trim().eq_ignore_ascii_case("safe")) => {
+            all & !(FAST_FP | FAST_MUL_LEGACY | CLASS_CONE_MUL)
+        }
+        (true, _) => all & !(FAST_MUL_LEGACY | CLASS_CONE_MUL),
     };
     parsed.map_or(default, |n| n & all)
 }

@@ -1038,7 +1038,18 @@ fn sun_tile_lean_compute_guard(shaders: &[Arc<Shader>]) -> bool {
 fn lean_shader_list() -> &'static [String] {
     static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     LIST.get_or_init(|| {
-        let list = parse_lean_shaders(std::env::var("LARP_LEAN_SHADERS").ok().as_deref());
+        // vodkamodka: with the switch unset, the programs this fork replaces by hand
+        // where the builds without the water and light faults run the translation
+        // (cloud density field, GI reprojection and sampling, material masks, water
+        // caustics and four more). `LARP_LEAN_SHADERS=none` empties the list.
+        const DEFAULT: &str = "0908c3a85098c08c,34fb51b8a0312e82,2dc364df5d3278b8,940c2635dc1312f4,\
+            f0c91b4d2578f5bf,6f225b641c5b0708,a25ed0e3d4d521ba,b1317a69b11072be,eae3498e6553afa8,0aa7934094794dbf";
+        let asked = std::env::var("LARP_LEAN_SHADERS").ok();
+        let list = match asked.as_deref().map(str::trim) {
+            Some(v) if v.eq_ignore_ascii_case("none") => Vec::new(),
+            Some(v) => parse_lean_shaders(Some(v)),
+            None => parse_lean_shaders(Some(DEFAULT)),
+        };
         if !list.is_empty() {
             tracing::info!(?list, "LARP_LEAN_SHADERS: these shaders run with unpromoted bindings");
         }

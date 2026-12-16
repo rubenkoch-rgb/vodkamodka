@@ -345,7 +345,10 @@ pub fn promote_bindings_enabled() -> bool {
         return false;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| env_switch_on("LARP_PROMOTE_BINDINGS"))
+    // vodkamodka: off unless asked for. On this fork's one target (RX 7900 XTX) the
+    // builds without promoted bindings show no water flashes, black shore or light
+    // flicker; `LARP_PROMOTE_BINDINGS=1` brings VODKA's default back.
+    *ON.get_or_init(|| std::env::var("LARP_PROMOTE_BINDINGS").ok().is_some_and(|v| env_switch_value(Some(&v))))
 }
 
 /// `LARP_ROOT_BUDGET_GUARD` (default on; `0`/`off` disables): a stage whose
