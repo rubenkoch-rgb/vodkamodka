@@ -464,11 +464,13 @@ fn amd_lighting_masks_only_fast_math_unless_explicitly_requested() {
     let strict = all & !(FAST_FP | FAST_MUL_LEGACY | CLASS_CONE_MUL);
     assert_ne!(strict, all);
     for mask in [None, Some(""), Some("bogus")] {
-        // vodkamodka: unset (or unreadable) keeps NaN/Inf-safe FAST_FP on AMD.
+        // vodkamodka: unset (or unreadable) is strict on AMD; `safe` keeps the
+        // NaN/Inf-safe FAST_FP.
         for fast in [None, Some("typo")] {
-            assert_eq!(shader_passes(mask, fast, true), all & !(FAST_MUL_LEGACY | CLASS_CONE_MUL));
+            assert_eq!(shader_passes(mask, fast, true), strict);
             assert_eq!(shader_passes(mask, fast, false), all);
         }
+        assert_eq!(shader_passes(mask, Some(" Safe "), true), all & !(FAST_MUL_LEGACY | CLASS_CONE_MUL));
         for fast in [Some("0"), Some(" OFF "), Some("false")] {
             assert_eq!(shader_passes(mask, fast, true), strict);
             assert_eq!(shader_passes(mask, fast, false), all);
@@ -479,6 +481,7 @@ fn amd_lighting_masks_only_fast_math_unless_explicitly_requested() {
     }
     assert_eq!(shader_passes(Some("0"), Some("1"), true), 0);
     assert_eq!(shader_passes(Some("0x300"), None, true), FAST_FP | FAST_MUL_LEGACY);
+    assert_eq!(shader_passes(None, None, true), strict);
     assert_eq!(shader_passes(Some("512"), Some("0"), true), FAST_FP);
 }
 

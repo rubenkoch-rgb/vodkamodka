@@ -358,9 +358,11 @@ fn a_pair_too_many_for_the_codes_left_leaves_the_others_moved_one_by_one() {
     let tight = a_pair_among_fillers(237);
     assert!(instructions(&tight, "s_mov_b64").is_empty());
     // (the pair's four sites, s30's two and two per filler)
+    // vodkamodka: the one-by-one fallback follows LARP_PAIRED_SHADOWS (off by default: the
+    // program then stays as it is, as in VODKA 0.7.1).
     assert_eq!(
         instructions(&tight, "s_mov_b32").len(),
-        6 + 2 * 237,
+        if crate::paired_shadows() { 6 + 2 * 237 } else { 0 },
         "every parked scalar moves alone"
     );
     // two more: not every lane alone either, so the program stays as it is
@@ -426,11 +428,14 @@ fn webs_that_do_not_all_get_a_pair_keep_none() {
     assert_eq!(places.len(), n, "each save has a register pair of its own");
     // one more pair: the first web would still get one, the second not
     let short = pairs_and_two_webs(70);
+    // vodkamodka: without the fallback (LARP_PAIRED_SHADOWS off, the default) the program
+    // stays as it is, as in VODKA 0.7.1.
+    let on = crate::paired_shadows();
     assert_eq!(
         instructions(&short, "s_mov_b64").len(),
-        2 * 70,
+        if on { 2 * 70 } else { 0 },
         "only the pairs"
     );
     // (53 even codes named, and each web's six sites alone)
-    assert_eq!(instructions(&short, "s_mov_b32").len(), 53 + 2 * 6);
+    assert_eq!(instructions(&short, "s_mov_b32").len(), if on { 53 + 2 * 6 } else { 53 });
 }
