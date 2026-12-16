@@ -115,7 +115,7 @@
 // - The LDS words where thread (0, 0) is not a lane of a copy: by_hash's values (above), not what the unpatched
 //   console code reads.
 
-#define P
+#define P precise
 
 #ifdef TV_TILED_LOCAL_LIGHTS
 cbuffer UserData : register(b0, space0) { uint4 ud[3]; };
@@ -2624,6 +2624,7 @@ void run_copy(bool inc, uint lx, uint ly)
     }
 }
 
+[WaveSize(32)]
 [numthreads(64, 1, 1)]
 void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
 {

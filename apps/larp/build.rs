@@ -102,12 +102,26 @@ fn dxc() -> PathBuf {
     "dxc".into()
 }
 
+/// Whether the replacements are compiled with strict IEEE float math
+/// (`-Gis`, every operation as if marked `precise`): the default, so the
+/// Radeon driver compiler cannot reorder or fuse what a replacement
+/// computes. `LARP_REPLACE_STRICT_FP=0` at build time gives dxc's own rules.
+fn strict_float() -> bool {
+    std::env::var("LARP_REPLACE_STRICT_FP").map_or(true, |v| v.trim() != "0")
+}
+
+/// The flags' own stamp: an output made under other flags is not fresh.
+fn flags_stamp() -> &'static str {
+    if strict_float() { "gis" } else { "plain" }
+}
+
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
 fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let run = Command::new(dxc)
         .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt, "-Qstrip_reflect"])
+        .args(strict_float().then_some("-Gis"))
         .arg(from)
         .arg("-Fo")
         .arg(&part)
@@ -203,6 +217,14 @@ fn replacements() {
     guard.lock().expect("lock shader replacement outputs");
     let mut include = None;
     newest_include(&shaders, &mut include);
+    // The compiler flags are part of what an output is made from: when they
+    // change, the stamp file is rewritten and counts as the newest include.
+    println!("cargo:rerun-if-env-changed=LARP_REPLACE_STRICT_FP");
+    let stamp = out.join("flags.stamp");
+    if std::fs::read_to_string(&stamp).ok().as_deref() != Some(flags_stamp()) {
+        std::fs::write(&stamp, flags_stamp()).unwrap_or_else(|e| panic!("{}: {e}", stamp.display()));
+    }
+    include = include.max(modified(&stamp));
     let mut jobs = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     let mut built = Vec::new();
