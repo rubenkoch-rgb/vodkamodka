@@ -109,7 +109,7 @@ fn translation_inputs() {
     pin_any(
         "translator",
         larp_shader::sources().iter().copied().chain([SHADER]),
-        &["0784904a1a07f40966a5be09c8720141649ecca2c411229d8f1e21dd95d1f54c"],
+        &["42c621f277a802661f9b5707d5a21a4fbf3366c20a7e9e01f80a006259cf83c3"],
     );
     // Per-program rules are deliberately excluded from sources().
     let src = repo().join("crates/larp-shader/src/emit");
@@ -125,7 +125,7 @@ fn translation_inputs() {
     pin(
         "per-program rules",
         rules,
-        "a75f1215ee1be468acd3babb65b153470d6283e657155e562deba150ed1f1161",
+        "f8132a0795a029bf18e5bf982c71bf3e7dad580c749f77a5b69b5ccaa2539c0a",
     );
 }
 
