@@ -108,6 +108,12 @@ mod buffer_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{classifier_uint, code_key, rules_for};
 pub mod sites;
+mod compat;
+pub use compat::{
+    PROMOTED_CBV_BASE, PROMOTED_SRV_BASE, PROMOTED_TABLE_SRV_SPACE, ROOT_SIGNATURE_DWORDS, SHIFT_PACK_SHIFT,
+    USER_PROMOTED_SRV_SHIFTS, amd_strict_fp, join_edges, link_mesh, link_pixel, loop_exit, promote_bindings_enabled,
+    promoted_tables_of, rdna4_device, root_budget_guard, set_host_rdna4, with_promote_cbvs_disabled,
+};
 mod container;
 mod counted;
 mod f16native;
@@ -461,6 +467,25 @@ pub struct HostShader {
     /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
     /// raw handles of it, which take the dword either way, or none.
     pub slot_views: Vec<(u8, u32)>,
+    // vodkamodka: the 0.7.2+ promotion fields the host side still reads. Always empty,
+    // zero or false for a translation of this (0.7.1) translator; see [`compat`].
+    /// Root CBVs promoted out of tables (0.7.2+): always empty here.
+    pub promoted_cbvs: Vec<(u8, u8, u32)>,
+    /// Root SRVs promoted out of tables (0.7.2+): always empty here.
+    pub promoted_srvs: Vec<(u8, u8, u32, u32)>,
+    /// Table SRVs promoted to root descriptor tables (0.7.2+): always empty here.
+    pub promoted_table_srvs: Vec<(u8, u8, u32, u8)>,
+    /// How many of them share one table (0.7.2+): always 0 here.
+    pub promoted_bundle: u8,
+    /// Sampler tables bound as root descriptor tables (0.7.2+): always empty here.
+    pub promoted_samplers: Vec<(u8, u8, u32, u8)>,
+    /// Table UAVs promoted to a root descriptor table (0.7.2+): always empty here.
+    pub promoted_table_uavs: Vec<(u8, u8, u32, u8)>,
+    /// Raw table SRVs ahead of promoted raw UAVs in the packed shifts (0.7.2+): always 0 here.
+    pub raw_uav_shift_base: u8,
+    /// Whether `SLOT_TABLES` words carry a shift in bits 28..29 (0.7.2+): always false
+    /// here, the program reads its shifts from `t<SLOT_SHIFTS>`.
+    pub packed_shifts: bool,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -580,6 +605,14 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         lds_meetings: [0; 2],
+        promoted_cbvs: Vec::new(),
+        promoted_srvs: Vec::new(),
+        promoted_table_srvs: Vec::new(),
+        promoted_bundle: 0,
+        promoted_samplers: Vec::new(),
+        promoted_table_uavs: Vec::new(),
+        raw_uav_shift_base: 0,
+        packed_shifts: false,
     })
 }
 
@@ -1754,6 +1787,14 @@ fn emit_program(
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
+        promoted_cbvs: Vec::new(),
+        promoted_srvs: Vec::new(),
+        promoted_table_srvs: Vec::new(),
+        promoted_bundle: 0,
+        promoted_samplers: Vec::new(),
+        promoted_table_uavs: Vec::new(),
+        raw_uav_shift_base: 0,
+        packed_shifts: false,
     };
     Ok((
         Form {
@@ -2087,6 +2128,14 @@ mod paired_retry_tests {
             lds_meetings: [0; 2],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
+            promoted_table_srvs: Vec::new(),
+            promoted_bundle: 0,
+            promoted_samplers: Vec::new(),
+            promoted_table_uavs: Vec::new(),
+            raw_uav_shift_base: 0,
+            packed_shifts: false,
         }
     }
 
