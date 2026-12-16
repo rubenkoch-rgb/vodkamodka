@@ -392,11 +392,23 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
     render
 }
 
+/// The unit the scaled render size is rounded to: the 16 x 16 tile, or with
+/// `LARP_RENDER_GRID=32` whole 32 x 32 blocks (3440x1440 Quality is then
+/// 2304x960 instead of 2288x960, whose width is 71.5 blocks; VODKA #3022
+/// reports speckle where the render size is not a multiple of 32). Read once.
+fn render_grid() -> i32 {
+    static UNIT: OnceLock<i32> = OnceLock::new();
+    *UNIT.get_or_init(|| match std::env::var("LARP_RENDER_GRID").ok().as_deref().map(str::trim) {
+        Some("32") => 32,
+        _ => GRID,
+    })
+}
+
 fn scaled_size(width: i32, height: i32, scale: f32, backend: u32) -> (i32, i32) {
     // Scaled render targets must agree with the number of full 16x16 tiles.
     // For example, 3440x1440 Balanced rounded to 1995x835 in 0.6.2 (#807).
     // Native DLAA uses the output rectangle itself, including 1080-line modes.
-    let unit = if backend == DLSS && scale == 1.0 { 1 } else { GRID };
+    let unit = if backend == DLSS && scale == 1.0 { 1 } else { render_grid() };
     let side = |output: i32| {
         let lines = (f64::from(output) * f64::from(scale) / f64::from(unit)).round() as i32;
         lines.min(output / unit).max(1) * unit

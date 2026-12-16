@@ -201,6 +201,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_OBJECT_DIRECT",
     "LARP_BARRIER_MERGE",
     "LARP_EXPOSURE_WAIT",
+    // The scaled render size is not part of a pipeline description.
+    "LARP_RENDER_GRID",
     "LARP_EXPOSURE_READ_WAIT",
     "LARP_FSR_AUTO_EXPOSURE",
     "LARP_FSR_PRE_EXPOSURE",
