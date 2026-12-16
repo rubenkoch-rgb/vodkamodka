@@ -10340,6 +10340,10 @@ impl<'a> Lower<'a> {
             && !(self.x.native.wave64 && host_uses_wave32())
             && !LANE_PAIRS.get()
             && !LOCAL_WAVES.get()
+            // Not on an AMD host: `amdxc64.dll` crashed on the widened form and RX 7000 cards
+            // lost the device (0x887A0006) seconds into the world; a handle kept per lane is
+            // the form the retry falls back to anyway (vodkamodka c834134).
+            && !host_is_amd()
             && self.whole_blocks().is_some();
         if !widenable || SPLIT_JOINS.get() {
             return Some(true);

@@ -786,7 +786,9 @@ impl KillsGoOn {
     /// is what unset says ([`kills_go_on_default`]).
     fn takes(&self, default: bool, hash: u64) -> bool {
         match self {
-            KillsGoOn::ByHost => default,
+            // Fixed on this fork: the programs that lost the device on Radeon (0x887A0006)
+            // leave at their kills by default too (vodkamodka c834134).
+            KillsGoOn::ByHost => default && !RDNA_DISCARD_PROGRAMS.contains(&hash),
             KillsGoOn::RdnaExclusions => default && !RDNA_DISCARD_PROGRAMS.contains(&hash),
             KillsGoOn::None => false,
             KillsGoOn::All => true,
@@ -1955,6 +1957,8 @@ mod kills_go_on_tests {
 
     const A: u64 = 0xc10e_7d95_d826_6d2a;
     const B: u64 = 0x43fc_2af1_f709_20f1;
+    /// A program outside the Radeon exclusions.
+    const SAFE: u64 = 0x1111_2222_3333_4444;
 
     #[test]
     fn rdna_exclusions_only_change_the_five_programs_on_an_enabled_amd_host() {
@@ -1962,7 +1966,7 @@ mod kills_go_on_tests {
         assert!(unread.is_empty());
         assert_eq!(policy, KillsGoOn::RdnaExclusions);
         for hash in super::RDNA_DISCARD_PROGRAMS {
-            assert!(kills_go_on_takes(&KillsGoOn::ByHost, true, true, hash));
+            assert!(!kills_go_on_takes(&KillsGoOn::ByHost, true, true, hash));
             assert!(!kills_go_on_takes(&policy, true, true, hash));
             assert!(kills_go_on_takes(&KillsGoOn::All, true, true, hash));
             assert!(kills_go_on_takes(&KillsGoOn::Named(vec![hash]), true, true, hash));
@@ -1986,7 +1990,8 @@ mod kills_go_on_tests {
             let (asked, unread) = read_kills_go_on(unset);
             assert_eq!(asked, KillsGoOn::ByHost, "{unset:?}");
             assert!(unread.is_empty(), "{unset:?}");
-            assert!(kills_go_on_takes(&asked, true, true, A) && kills_go_on_takes(&asked, true, true, B), "{unset:?}");
+            assert!(kills_go_on_takes(&asked, true, true, SAFE), "{unset:?}");
+            assert!(!kills_go_on_takes(&asked, true, true, A) && !kills_go_on_takes(&asked, true, true, B), "{unset:?}");
             assert_eq!(asked.key(true).as_deref(), Some("all"), "{unset:?}");
         }
         for off in ["0", "off", " NONE ", "false", "no"] {
@@ -2064,7 +2069,8 @@ mod kills_go_on_tests {
     fn kills_go_on_takes_programs_on_an_amd_host_only() {
         for value in [None, Some("all"), Some("1"), Some("c10e7d95d8266d2a"), Some("all,c10e7d95d8266d2a")] {
             let (asked, _) = read_kills_go_on(value);
-            assert!(kills_go_on_takes(&asked, true, true, A), "{value:?}");
+            let target = if value.is_none() { SAFE } else { A };
+            assert!(kills_go_on_takes(&asked, true, true, target), "{value:?}");
             for default in [false, true] {
                 assert!(
                     !kills_go_on_takes(&asked, false, default, A) && !kills_go_on_takes(&asked, false, default, B),
@@ -2083,7 +2089,7 @@ mod kills_go_on_tests {
             let (asked, unread) = read_kills_go_on(Some(value));
             assert_eq!(asked, KillsGoOn::ByHost, "{value:?}");
             assert_eq!(unread, [entry], "{value:?}");
-            assert!(kills_go_on_takes(&asked, true, true, A) && !kills_go_on_takes(&asked, false, true, A), "{value:?}");
+            assert!(kills_go_on_takes(&asked, true, true, SAFE) && !kills_go_on_takes(&asked, false, true, SAFE), "{value:?}");
         }
         let (asked, unread) = read_kills_go_on(Some("all,Junk"));
         assert_eq!(asked, KillsGoOn::All);
