@@ -2517,7 +2517,18 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             .is_ok()
         {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
-            larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+            // `LARP_HOST_MAX_WAVE=32` on a card that runs waves of 32 and 64 (AMD RDNA):
+            // translate as for a host of 32-lane waves, the forms every 32-lane card runs.
+            // Part of each translation's cache key; anything else leaves the card's own.
+            let asked = std::env::var("LARP_HOST_MAX_WAVE").ok().and_then(|v| v.trim().parse::<u32>().ok());
+            let lanes = match asked {
+                Some(32) if o1.WaveLaneCountMin <= 32 && o1.WaveLaneCountMax >= 32 => {
+                    tracing::info!("LARP_HOST_MAX_WAVE=32: translating for waves of 32 lanes");
+                    32
+                }
+                _ => o1.WaveLaneCountMax,
+            };
+            larp_shader::emit::set_host_max_wave(lanes);
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
